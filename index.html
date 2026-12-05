@@ -262,7 +262,7 @@ const tick = () => tone(520, 0.05);
 
 // ---------- Music ----------
 // Looping chiptune built from the same square-wave blip as the paddle hit (A4 = 440 Hz, C5 ≈ 520 Hz).
-// Three moods: 'game' (menus and matches), 'tense' (mini-games, blackjack), 'calm' (fishing trips).
+// Four moods: 'game' (menus and matches), 'tense' (mini-games, blackjack), 'calm' (fishing) and 'zen' (Zen mode).
 let musicOn = true;
 try { musicOn = localStorage.getItem('wiffwaff-music') !== 'off'; } catch (e) {}
 const hz = n => 440 * Math.pow(2, (n - 69) / 12);     // MIDI note number → frequency
@@ -276,14 +276,32 @@ function mNote(t, n, dur, type, vol, attack = 0.004) {
   o.connect(g).connect(music.gain);
   o.start(t); o.stop(t + dur + 0.02);
 }
-function mHat(t, vol, dur = 0.03) {
+function noiseBuffer() {
   if (!music.noise) {
     const len = Math.floor(actx.sampleRate * 0.1), buf = actx.createBuffer(1, len, actx.sampleRate), d = buf.getChannelData(0);
     for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
     music.noise = buf;
   }
+  return music.noise;
+}
+// A soft bell: a sine with a long fade and a faint ring an octave up.
+function mBell(t, n, vol, dur = 3) {
+  mNote(t, n, dur, 'sine', vol, 0.006);
+  mNote(t, n + 12, dur * 0.4, 'sine', vol * 0.25, 0.004);
+}
+// A slow swell of filtered noise, like a breath or a wave rolling in and out.
+function mBreath(t, dur, vol = 0.03) {
   const s = actx.createBufferSource(), f = actx.createBiquadFilter(), g = actx.createGain();
-  s.buffer = music.noise; f.type = 'highpass'; f.frequency.value = 7000;
+  s.buffer = noiseBuffer(); s.loop = true;
+  f.type = 'lowpass'; f.Q.value = 0.7;
+  f.frequency.setValueAtTime(250, t); f.frequency.linearRampToValueAtTime(900, t + dur * 0.45); f.frequency.linearRampToValueAtTime(250, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + dur * 0.45); g.gain.linearRampToValueAtTime(0.0001, t + dur);
+  s.connect(f).connect(g).connect(music.gain);
+  s.start(t); s.stop(t + dur + 0.05);
+}
+function mHat(t, vol, dur = 0.03) {
+  const s = actx.createBufferSource(), f = actx.createBiquadFilter(), g = actx.createGain();
+  s.buffer = noiseBuffer(); f.type = 'highpass'; f.frequency.value = 7000;
   g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
   s.connect(f).connect(g).connect(music.gain);
   s.start(t); s.stop(t + dur + 0.01);
@@ -330,10 +348,39 @@ const TRACKS = {
       if (s === 10 && Math.random() < 0.5) mNote(t, ch[Math.floor(Math.random() * 4)] + 24, 0.4, 'sine', 0.018, 0.005);
     },
   },
+  // Zen mode: very slow and spacious. A low drone and soft pad swell under each chord
+  // (Dm9 – B♭maj7 – Fmaj7 – C/E, two bars each), slow breaths of wind, and bells wandering
+  // around the D minor pentatonic so the melody never quite repeats. Now and then, a wind chime.
+  zen: {
+    bpm: 54, vol: 1,
+    chords: [[38, [62, 65, 69, 72]], [34, [58, 62, 65, 69]], [41, [60, 64, 65, 69]], [40, [60, 62, 64, 67]]],
+    scale: [69, 72, 74, 77, 79, 81, 84, 86],      // A C D F G A C D: D minor pentatonic
+    walk: 3,
+    play(i, t, sd) {
+      const bar = Math.floor(i / 16) % 8, s = i % 16, [root, pad] = this.chords[Math.floor(bar / 2)];
+      if (s === 0 && bar % 2 === 0) {
+        const len = sd * 32;
+        mNote(t, root, len, 'sine', 0.09, 1.5);                       // drone
+        mNote(t, root + 7, len * 0.9, 'triangle', 0.02, 2.5);           // its fifth, fading in
+        pad.forEach((n, j) => mNote(t + j * sd * 0.5, n, len * 0.95, 'sine', 0.011, 2.5));   // a slowly blooming chord
+        mBreath(t + sd * 4, len * 0.8);
+      }
+      // The bells: a gentle random walk through the scale, with plenty of space between notes
+      if (s % 2 === 0 && Math.random() < (s % 8 === 0 ? 0.55 : 0.22)) {
+        this.walk = Math.max(0, Math.min(this.scale.length - 1, this.walk + [-2, -1, -1, 1, 1, 2][Math.floor(Math.random() * 6)]));
+        mBell(t, this.scale[this.walk], 0.03, 3.2);
+      }
+      // A wind chime: a quick, quiet tumble of high notes
+      if (s === 12 && Math.random() < 0.12) {
+        for (let j = 0; j < 4; j++) mBell(t + j * 0.11 + Math.random() * 0.04, this.scale[this.scale.length - 1 - Math.floor(Math.random() * 4)] + 12, 0.007, 1.6);
+      }
+    },
+  },
 };
 function musicTrackFor() {
   if (mode === 'minigame' || mode === 'blackjack') return 'tense';
-  if (mode === 'fishing' || mode === 'zen') return 'calm';
+  if (mode === 'zen') return 'zen';
+  if (mode === 'fishing') return 'calm';
   return 'game';
 }
 function updateMusic() {
