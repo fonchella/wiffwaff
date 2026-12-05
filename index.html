@@ -9,7 +9,7 @@
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none;
                -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
-  canvas { position: absolute; inset: 0; margin: auto; display: block; touch-action: none; }
+  canvas { position: fixed; left: 0; top: 0; display: block; touch-action: none; }
 </style>
 </head>
 <body>
@@ -68,15 +68,44 @@ const COLORS = {
 const FONT = 'system-ui, "Segoe UI", sans-serif';
 
 // ---------- Canvas setup ----------
+// The game is laid out on a W x H board, but the canvas covers the whole window at the
+// screen's real resolution, so it stays sharp on 4K and high-DPI screens. VIEW says where
+// the board sits on the canvas: scale is canvas pixels per board unit, x/y its top-left
+// corner. Any space left over on wide (or tall) screens is filled by drawMargins().
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
+const MAX_CANVAS_PIXELS = 3840 * 2400;   // keeps very large screens (5K and up) fast
+const VIEW = { scale: 1, x: 0, y: 0, cssW: 0, cssH: 0, dpr: 0, marginTick: 0 };
 function fit() {
-  const s = Math.min(innerWidth / W, innerHeight / H);
-  canvas.style.width = W * s + 'px';
-  canvas.style.height = H * s + 'px';
+  const cssW = innerWidth, cssH = innerHeight;
+  let dpr = window.devicePixelRatio || 1;
+  dpr = Math.min(dpr, Math.sqrt(MAX_CANVAS_PIXELS / (cssW * cssH)));
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = cssH + 'px';
+  const s = Math.min(canvas.width / W, canvas.height / H);
+  VIEW.scale = s;
+  VIEW.x = Math.round((canvas.width - W * s) / 2);
+  VIEW.y = Math.round((canvas.height - H * s) / 2);
+  VIEW.cssW = cssW; VIEW.cssH = cssH; VIEW.dpr = window.devicePixelRatio || 1;
+  VIEW.marginTick = 0;                                 // resizing clears the canvas: repaint the margins now
 }
-addEventListener('resize', fit);
+// Window size or zoom changes (including dragging to a monitor with a different DPI).
+function refit() {
+  if (innerWidth !== VIEW.cssW || innerHeight !== VIEW.cssH || (window.devicePixelRatio || 1) !== VIEW.dpr) fit();
+}
+addEventListener('resize', refit);
 fit();
+// Canvas shadows are measured in canvas pixels and ignore the transform, so scale them
+// with the board to keep glows the same size at every resolution.
+{
+  const blur = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, 'shadowBlur');
+  Object.defineProperty(ctx, 'shadowBlur', {
+    get() { return blur.get.call(this) / VIEW.scale; },
+    set(v) { blur.set.call(this, v * VIEW.scale); },
+  });
+}
 
 // ---------- Small drawing helpers ----------
 function line(x1, y1, x2, y2) { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); }
@@ -119,7 +148,7 @@ function wrapText(str, x, y, maxW, lineH, size, color, weight = 500) {
 // ---------- Pitches ----------
 // Each pitch draws the whole background, and sets the colours of the two balls.
 const STARS = Array.from({ length: 150 }, () => ({
-  x: Math.random() * W, y: Math.random() * H, r: Math.random() * 1.4 + 0.3, ph: Math.random() * Math.PI * 2
+  x: 6 + Math.random() * (W - 12),                     // not on the very edge: drawMargins() stretches it y: Math.random() * H, r: Math.random() * 1.4 + 0.3, ph: Math.random() * Math.PI * 2
 }));
 
 const PITCHES = [
@@ -1601,7 +1630,8 @@ function buttonAt(x, y) {
 }
 function canvasPoint(e) {
   const r = canvas.getBoundingClientRect();
-  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+  const k = canvas.width / r.width;                    // canvas pixels per CSS pixel
+  return { x: ((e.clientX - r.left) * k - VIEW.x) / VIEW.scale, y: ((e.clientY - r.top) * k - VIEW.y) / VIEW.scale };
 }
 canvas.addEventListener('mousemove', e => {
   const p = canvasPoint(e), b = buttonAt(p.x, p.y);
@@ -3892,6 +3922,60 @@ function drawOver() {
 }
 
 function draw() {
+  ctx.setTransform(VIEW.scale, 0, 0, VIEW.scale, VIEW.x, VIEW.y);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();   // nothing spills into the margins
+  drawBoard();
+  ctx.restore();
+  drawMargins();
+}
+
+// On screens wider (or taller) than the board, fill the spare space with a soft, darkened
+// stretch of the board's outermost edge instead of black bars. It follows whatever is on
+// screen (the pitch, the menus, the mini-games). The board never draws outside its own
+// rectangle and the canvas keeps its pixels, so the margins are only repainted every few
+// frames, from the edge sampled into a tiny canvas: cheap even on a 4K screen.
+const AMBIENT = { canvas: document.createElement('canvas'), n: 96, depth: 32, every: 6 };
+AMBIENT.ctx = AMBIENT.canvas.getContext('2d');
+function drawMargins() {
+  const s = VIEW.scale, gx = VIEW.x, gy = VIEW.y, gw = W * s, gh = H * s;
+  const cw = canvas.width, ch = canvas.height;
+  const right = cw - gx - gw, bottom = ch - gy - gh;
+  if (gx <= 0 && gy <= 0 && right <= 0 && bottom <= 0) return;
+  if (VIEW.marginTick++ % AMBIENT.every !== 0) return;
+  const wide = gx > 0 || right > 0, n = AMBIENT.n, d = AMBIENT.depth;
+  const a = AMBIENT.canvas, actx = AMBIENT.ctx;
+  const strip = Math.max(1, Math.round(2 * s));        // the outermost 2 board units
+  // The small canvas holds both margins, already shaded: in wide mode the left one in
+  // columns 0..d (darkest at column 0), the right one in columns d..2d (darkest at 2d);
+  // in tall mode the same with rows, top then bottom.
+  const aw = wide ? 2 * d : n, ah = wide ? n : 2 * d;
+  if (a.width !== aw || a.height !== ah) { a.width = aw; a.height = ah; }
+  actx.imageSmoothingEnabled = true; actx.imageSmoothingQuality = 'high';
+  if (wide) {
+    actx.drawImage(canvas, gx, gy, strip, gh, 0, 0, d, n);
+    actx.drawImage(canvas, gx + gw - strip, gy, strip, gh, d, 0, d, n);
+  } else {
+    actx.drawImage(canvas, gx, gy, gw, strip, 0, 0, n, d);
+    actx.drawImage(canvas, gx, gy + gh - strip, gw, strip, 0, d, n, d);
+  }
+  const g = wide ? actx.createLinearGradient(0, 0, 2 * d, 0) : actx.createLinearGradient(0, 0, 0, 2 * d);
+  g.addColorStop(0, 'rgba(0,0,0,0.75)'); g.addColorStop(0.5, 'rgba(0,0,0,0.1)');
+  g.addColorStop(0.5, 'rgba(0,0,0,0.1)'); g.addColorStop(1, 'rgba(0,0,0,0.75)');
+  actx.fillStyle = g; actx.fillRect(0, 0, aw, ah);
+  // Stretch each half over its margin (inset half a pixel so the halves don't blend).
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  if (wide) {
+    if (gx > 0) ctx.drawImage(a, 0, 0, d - 0.5, n, 0, 0, gx, ch);
+    if (right > 0) ctx.drawImage(a, d + 0.5, 0, d - 0.5, n, gx + gw, 0, right, ch);
+  } else {
+    if (gy > 0) ctx.drawImage(a, 0, 0, n, d - 0.5, 0, 0, cw, gy);
+    if (bottom > 0) ctx.drawImage(a, 0, d + 0.5, n, d - 0.5, 0, gy + gh, cw, bottom);
+  }
+}
+
+function drawBoard() {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, W, H);
   const inMatch = mode === 'play' || mode === 'paused' || mode === 'flip' || mode === 'minigame' || mode === 'blackjack';
@@ -3987,6 +4071,7 @@ function draw() {
 // ---------- Main loop ----------
 let last = performance.now();
 function frame(now) {
+  refit();
   const dt = Math.min(0.033, (now - last) / 1000);
   last = now;
   update(dt);
