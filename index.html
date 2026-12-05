@@ -1,0 +1,3572 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WiffWaff</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: absolute; inset: 0; margin: auto; display: block; }
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="600"></canvas>
+<script>
+// ---------- Settings ----------
+const GAME_TITLE = 'WiffWaff';
+const W = 960, H = 600;
+const WIN_SCORE = 7;
+const WIN_SCORE_DOUBLE = 9;   // first-to score in Double Trouble
+const PADDLE = { w: 14, h: 96, speed: 520, margin: 36 };
+const BALL = { r: 9, startSpeed: 380, maxSpeed: 900, speedUp: 1.06 };
+const FLIP_TIME = 1.4; // seconds the pitch-flip animation lasts
+
+// CPU difficulty levels (1-player mode only).
+//   aiSpeed:   CPU paddle speed as a fraction of the player's
+//   aiError:   how far off the CPU aims (bigger = more misses)
+//   reactAt:   how far across the court the ball must be before the CPU reacts (0..1)
+//   ballSpeed: serve speed
+//   aiCast:    chance, twice a second, that the CPU tries to cast a spell
+//   aiCareful: the CPU avoids casting itself into Burnout
+//   aiDodge:   the CPU moves out of the way of bombs
+//   flip:      when the player scores, the pitch flips and the point goes to the CPU instead
+//   alwaysServeToPlayer: every serve heads toward the player
+const DIFFICULTIES = [
+  { name: 'Easy',       blurb: 'A relaxed opponent',      color: '#4ade80', aiSpeed: 0.45, aiError: 2.2, reactAt: 0.6,  ballSpeed: 300, aiCast: 0.08 },
+  { name: 'Medium',     blurb: 'A fair fight',            color: '#facc15', aiSpeed: 0.62, aiError: 1.6, reactAt: 0.4,  ballSpeed: 340, aiCast: 0.18, aiDodge: true },
+  { name: 'Hard',       blurb: 'Sharp reflexes',          color: '#fb923c', aiSpeed: 0.82, aiError: 1.1, reactAt: 0.25, ballSpeed: 380, aiCast: 0.3,  aiDodge: true, aiCareful: true },
+  { name: 'Impossible', blurb: 'The rules are… flexible', color: '#f87171', aiSpeed: 0.82, aiError: 1.1, reactAt: 0.25, ballSpeed: 380, aiCast: 0.45, aiDodge: true, aiCareful: true, flip: true, alwaysServeToPlayer: true },
+];
+
+// ---------- Mana rules ----------
+const MANA = {
+  max: 100,            // size of the mana bar
+  start: 30,           // mana at the start of a match
+  regen: 1.5,          // mana per second, always (paused during Burnout)
+  comebackRegen: 0.5,  // extra mana per second for each point you're behind...
+  comebackMax: 2,      // ...up to this much
+  hitGain: 6,          // mana for each return
+  flowMax: 5,          // Flow: +1 per return in a row, reset when you concede
+  flowBonus: 0.2,      // each Flow pip adds 20% to return mana
+  edgeBonus: 4,        // extra mana for returning with the outer part of the paddle
+  edgeZone: 0.6,       // "outer part" = further than 60% from the paddle's centre
+  pointGain: 10,       // mana for scoring a point
+  heatPerMana: 1,      // heat gained for each mana spent (two spells within a second or two = Burnout)
+  heatDecay: 5,        // heat lost per second
+  heatSurcharge: 200,  // spell cost x (1 + heat / 200): at 70 heat spells cost 35% more
+  burnoutAt: 70,       // heat that triggers Burnout
+  burnoutTime: 4,      // seconds of Burnout: no casting, no passive regen
+};
+
+const COLORS = {
+  left: '#22d3ee', right: '#f472b6',
+  text: '#e2e8f0', dim: '#94a3b8', mana: '#60a5fa'
+};
+const FONT = 'system-ui, "Segoe UI", sans-serif';
+
+// ---------- Canvas setup ----------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  canvas.style.width = W * s + 'px';
+  canvas.style.height = H * s + 'px';
+}
+addEventListener('resize', fit);
+fit();
+
+// ---------- Small drawing helpers ----------
+function line(x1, y1, x2, y2) { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); }
+function circle(x, y, r) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); }
+function withAlpha(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+}
+function roundRect(x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function text(str, x, y, size, color, weight = 600, align = 'center') {
+  ctx.font = `${weight} ${size}px ${FONT}`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+// Draws text wrapped to maxW; returns the y below the last line.
+function wrapText(str, x, y, maxW, lineH, size, color, weight = 500) {
+  ctx.font = `${weight} ${size}px ${FONT}`;
+  let lineStr = '';
+  for (const word of str.split(' ')) {
+    const test = lineStr ? lineStr + ' ' + word : word;
+    if (ctx.measureText(test).width > maxW && lineStr) {
+      text(lineStr, x, y, size, color, weight, 'left');
+      y += lineH; lineStr = word;
+    } else lineStr = test;
+  }
+  if (lineStr) { text(lineStr, x, y, size, color, weight, 'left'); y += lineH; }
+  return y;
+}
+
+// ---------- Pitches ----------
+// Each pitch draws the whole background, and sets the colours of the two balls.
+const STARS = Array.from({ length: 150 }, () => ({
+  x: Math.random() * W, y: Math.random() * H, r: Math.random() * 1.4 + 0.3, ph: Math.random() * Math.PI * 2
+}));
+
+const PITCHES = [
+  {
+    name: 'Neon', ball: '#fde68a', ball2: '#a7f3d0',
+    draw() {
+      ctx.fillStyle = '#0b1020';
+      ctx.fillRect(-20, -20, W + 40, H + 40);
+      ctx.strokeStyle = 'rgba(148,163,184,0.25)';
+      ctx.lineWidth = 4; ctx.setLineDash([14, 18]);
+      line(W / 2, 0, W / 2, H);
+      ctx.setLineDash([]);
+      ctx.lineWidth = 2; circle(W / 2, H / 2, 70); ctx.stroke();
+    }
+  },
+  {
+    name: 'Football', ball: '#ffffff', ball2: '#fde047',
+    draw() {
+      ctx.fillStyle = '#257530';
+      ctx.fillRect(-20, -20, W + 40, H + 40);
+      const n = 12, sw = W / n;
+      for (let i = 0; i < n; i++) {
+        ctx.fillStyle = i % 2 ? '#2f8f3a' : '#277a31';
+        ctx.fillRect(i * sw, -20, sw + 1, H + 40);
+      }
+      ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 3;
+      ctx.strokeRect(10, 10, W - 20, H - 20);              // touchlines
+      line(W / 2, 10, W / 2, H - 10);                      // halfway line
+      circle(W / 2, H / 2, 75); ctx.stroke();              // centre circle
+      ctx.strokeRect(10, H / 2 - 150, 120, 300);           // penalty areas
+      ctx.strokeRect(W - 130, H / 2 - 150, 120, 300);
+      ctx.strokeRect(10, H / 2 - 70, 45, 140);             // goal areas
+      ctx.strokeRect(W - 55, H / 2 - 70, 45, 140);
+      ctx.beginPath(); ctx.arc(95, H / 2, 75, -1.085, 1.085); ctx.stroke();                     // penalty arcs
+      ctx.beginPath(); ctx.arc(W - 95, H / 2, 75, Math.PI - 1.085, Math.PI + 1.085); ctx.stroke();
+      ctx.fillStyle = '#fff';
+      circle(W / 2, H / 2, 5); ctx.fill();                 // spots
+      circle(95, H / 2, 4); ctx.fill();
+      circle(W - 95, H / 2, 4); ctx.fill();
+    }
+  },
+  {
+    name: 'Table Top', ball: '#fb923c', ball2: '#ffffff',
+    draw() {
+      const g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, '#1d4a9e'); g.addColorStop(1, '#173d85');
+      ctx.fillStyle = g;
+      ctx.fillRect(-20, -20, W + 40, H + 40);
+      ctx.strokeStyle = 'rgba(255,255,255,0.95)'; ctx.lineWidth = 6;
+      ctx.strokeRect(8, 8, W - 16, H - 16);                // table edges
+      ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+      line(8, H / 2, W - 8, H / 2);                        // centre line
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';                  // net shadow
+      ctx.fillRect(W / 2 + 2, 0, 14, H);
+      ctx.fillStyle = '#0f172a';                           // net
+      ctx.fillRect(W / 2 - 4, 0, 8, H);
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';             // net tape
+      ctx.fillRect(W / 2 - 1.5, 0, 3, H);
+    }
+  },
+  {
+    name: 'Deep Space', ball: '#fde68a', ball2: '#c4b5fd',
+    draw() {
+      ctx.fillStyle = '#04050d';
+      ctx.fillRect(-20, -20, W + 40, H + 40);
+      const neb = (x, y, r, c) => {
+        const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+        g.addColorStop(0, c); g.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+      };
+      neb(W * 0.22, H * 0.3, 320, 'rgba(99,102,241,0.20)');
+      neb(W * 0.78, H * 0.72, 300, 'rgba(236,72,153,0.16)');
+      ctx.fillStyle = '#fff';
+      for (const s of STARS) {
+        ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(clock * 1.3 + s.ph));
+        circle(s.x, s.y, s.r); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      // Ringed planet in the corner
+      const px = W - 120, py = 105;
+      const pg = ctx.createRadialGradient(px - 14, py - 14, 4, px, py, 42);
+      pg.addColorStop(0, '#fcd9b6'); pg.addColorStop(1, '#9a5b3c');
+      ctx.fillStyle = pg; circle(px, py, 38); ctx.fill();
+      ctx.strokeStyle = 'rgba(253,230,138,0.55)'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.ellipse(px, py, 66, 14, -0.35, 0, Math.PI * 2); ctx.stroke();
+      // Dotted centre line
+      ctx.fillStyle = 'rgba(196,181,253,0.45)';
+      for (let y = 12; y < H; y += 24) { circle(W / 2, y, 2.2); ctx.fill(); }
+    }
+  },
+];
+
+// ---------- Sound ----------
+let actx = null, muted = false;
+function ensureAudio() {
+  if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (actx && actx.state === 'suspended') actx.resume();
+}
+function tone(freq, dur = 0.07, type = 'square', vol = 0.05, delay = 0) {
+  if (!actx || muted) return;
+  const t = actx.currentTime + delay;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(actx.destination);
+  o.start(t); o.stop(t + dur);
+}
+const tick = () => tone(520, 0.05);
+
+// ---------- State ----------
+let mode = 'menu';            // menu | difficulty | book | play | minigame | flip | paused | over
+let prevMode = 'play';
+let menuIndex = 0;            // main menu: 0 vs CPU, 1 two players, 2 Double Trouble, 3 pitch, 4 spells, 5 stimulants, 6 spell book
+let diffIndex = 1;            // index into DIFFICULTIES
+let pitchIndex = 0;           // index into PITCHES
+let doubleTrouble = false;
+let spellsOn = true;
+let stimsOn = true;           // Stimulants: a separate system from magic
+let vsAI = true;
+const left  = { x: PADDLE.margin, y: H / 2 - PADDLE.h / 2, score: 0, color: COLORS.left };
+const right = { x: W - PADDLE.margin - PADDLE.w, y: H / 2 - PADDLE.h / 2, score: 0, color: COLORS.right };
+let balls = [];               // each: { x, y, vx, vy, r, speed, homeY, colorKey, state: serve|live|out, serveTimer, dir, trail }
+let winner = null, aiError = 0, aiCastClock = 0, aiSacClock = 0;
+let flipTimer = 0, flipMsg = '', flipBall = null, flipReturn = 'play';
+let minigame = null;          // the mini-game in progress, if any (see MINI-GAMES)
+let bookPage = 0;             // Spell Book: 0 spells & mana, 1 mini-games, 2 stimulants
+const BOOK_PAGES = 4;
+let selIndex = 0;            // highlighted button on the pause / game-over screens
+let mouseOver = null;         // button the mouse is over (for highlighting)
+let shake = 0, flash = 0, clock = 0;
+const particles = [], popups = [];
+
+const diff = () => DIFFICULTIES[diffIndex];
+const pitch = () => PITCHES[pitchIndex];
+const winScore = () => doubleTrouble ? WIN_SCORE_DOUBLE : WIN_SCORE;
+const opp = p => p === left ? right : left;
+const towardDir = p => p === left ? -1 : 1;            // x-direction a ball moves when heading at p
+const onSideOf = (b, p) => p === left ? b.x < W / 2 : b.x > W / 2;
+const sideX = p => p === left ? W * 0.25 : W * 0.75;
+
+// Remember menu choices between visits
+function loadSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem('wiffwaff') || '{}');
+    if (typeof s.doubleTrouble === 'boolean') doubleTrouble = s.doubleTrouble;
+    if (typeof s.spellsOn === 'boolean') spellsOn = s.spellsOn;
+    if (typeof s.stimsOn === 'boolean') stimsOn = s.stimsOn;
+    if (Number.isInteger(s.pitch) && PITCHES[s.pitch]) pitchIndex = s.pitch;
+    if (Number.isInteger(s.diff) && DIFFICULTIES[s.diff]) diffIndex = s.diff;
+  } catch (e) {}
+}
+function saveSettings() {
+  try { localStorage.setItem('wiffwaff', JSON.stringify({ doubleTrouble, spellsOn, stimsOn, pitch: pitchIndex, diff: diffIndex })); } catch (e) {}
+}
+loadSettings();
+
+// ---------- Effects ----------
+function burst(x, y, color, n, power) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = Math.random() * power;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.4 + Math.random() * 0.4, max: 0.8, color });
+  }
+}
+function popup(str, x, y, color, size = 22) {
+  // Stack below any recent popup in the same spot so they don't overlap.
+  const near = popups.filter(q => Math.abs(q.x - x) < 120 && Math.abs(q.y - y) < size * 1.2 + 40 && q.life > 0.6).length;
+  popups.push({ str, x, y: y + near * (size + 8), color, size, life: 1.2, max: 1.2 });
+}
+
+// =====================================================================
+// SPELLS
+// Each spell is one object in this list. To add a spell, add an object with:
+//   id, name, color, cost, cooldown, (duration), desc
+//   icon(cx, cy, size)     draws the spell's icon
+//   cast(p)                what happens when player p casts it
+//   canCast(p)  optional   return true, or a short reason it can't be cast now
+//   reset()     optional   clear the spell's state at the start of a match
+//   update(dt)  optional   runs every frame during play
+//   collide(b, prevX)      optional: lets the spell push balls and bombs around
+//   hidesBall(b)           optional: return true to make a ball invisible
+//   drawBelow() / drawAbove()  optional: draw under / over the paddles and balls
+//   aiWants(p)  optional   return true when it's a good moment for the CPU to cast it
+//   backfire(p) optional   checked before casting: start a mini-game instead and return
+//                          'free' (no mana spent) or 'paid' (mana spent, spell not cast)
+//   badge(p)    optional   { filled, total, color }: pips shown under the spell's slot
+// =====================================================================
+const SPELLS = [
+  // ---------------- ICE WALL ----------------
+  {
+    id: 'ice', name: 'Ice Wall', color: '#7dd3fc', cost: 40, cooldown: 12, duration: 4, paysOnCast: true,
+    desc: 'Freezes a solid wall along the centre line. Whoever has the ball on their side has to play squash against it.',
+    halfWidth: 8,
+    wall: null,                                  // { timer, caster } while the wall is up
+    reset() { this.wall = null; },
+    // A second Ice Wall while one is up starts the Frostbite mini-game.
+    backfire(p) {
+      if (!this.wall) return null;
+      popup('FROSTBITE!', sideX(p), 150, '#7dd3fc', 26);
+      startFrostbite(p);
+      return 'free';
+    },
+    cast(p) {
+      this.wall = { timer: this.duration, caster: p };
+      for (let y = 0; y < H; y += 20) burst(W / 2, y, '#bae6fd', 3, 160);
+      tone(1400, 0.12, 'triangle', 0.05); tone(1800, 0.2, 'triangle', 0.04, 0.06);
+    },
+    update(dt) {
+      if (!this.wall) return;
+      this.wall.timer -= dt;
+      if (this.wall.timer <= 0) {
+        for (let y = 0; y < H; y += 12) burst(W / 2, y, '#e0f2fe', 3, 260);
+        tone(900, 0.15, 'triangle', 0.04); tone(500, 0.2, 'triangle', 0.04, 0.05);
+        this.wall = null;
+      }
+    },
+    collide(b, prevX) {
+      if (!this.wall) return;
+      const hw = this.halfWidth;
+      const side = prevX < W / 2 ? -1 : prevX > W / 2 ? 1 : (Math.sign(b.vx) || 1);
+      if (side < 0 && b.x + b.r > W / 2 - hw) {
+        b.x = W / 2 - hw - b.r; b.vx = -Math.abs(b.vx);
+      } else if (side > 0 && b.x - b.r < W / 2 + hw) {
+        b.x = W / 2 + hw + b.r; b.vx = Math.abs(b.vx);
+      } else return;
+      // A spiked ball bounced straight back at whoever spiked it: now it'll get *them* (see hitPaddle).
+      if (b.spikedBy && (side < 0) === (b.spikedBy === left)) {
+        if (!b.spikeReflected) popup('SPIKE BOUNCED BACK!', sideX(b.spikedBy), 270, '#facc15', 16);
+        b.spikeReflected = true;
+      }
+      // Bombs and fireballs bounced back at their caster hit them like anyone else (bullets are the exception:
+      // they just ricochet until the wall melts).
+      if (b.owner && !b.target) startRicochet(b);          // projectiles (not balls) leave a red dotted trail
+      if (b.owner && !b.target && !b.barrage && !b.bouncedBack && (side < 0) === (b.owner === left)) {
+        b.bouncedBack = true;
+        popup(spellById('bomb').bombs.includes(b) ? 'BOMB BOUNCED BACK!' : 'FIREBALL BOUNCED BACK!', sideX(b.owner), 270, '#fb923c', 16);
+      }
+      burst(b.x, b.y, '#bae6fd', 10, 200);
+      tone(1200, 0.04, 'triangle', 0.04);
+    },
+    drawBelow() {
+      if (!this.wall) return;
+      const t = this.wall.timer, hw = this.halfWidth;
+      ctx.globalAlpha = t < 1 ? (Math.floor(t * 8) % 2 ? 0.45 : 1) : Math.min(1, (this.duration - t) * 6);
+      const g = ctx.createLinearGradient(W / 2 - hw, 0, W / 2 + hw, 0);
+      g.addColorStop(0, 'rgba(186,230,253,0.6)'); g.addColorStop(0.5, 'rgba(240,249,255,0.95)'); g.addColorStop(1, 'rgba(186,230,253,0.6)');
+      ctx.shadowColor = '#7dd3fc'; ctx.shadowBlur = 25;
+      ctx.fillStyle = g; ctx.fillRect(W / 2 - hw, 0, hw * 2, H);
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(224,242,254,0.85)';
+      for (let y = 14; y < H; y += 28) {           // ice crystals along both faces
+        const s1 = 5 + (Math.sin(y * 12.9) * 0.5 + 0.5) * 9, s2 = 5 + (Math.sin(y * 7.3) * 0.5 + 0.5) * 9;
+        ctx.beginPath(); ctx.moveTo(W / 2 - hw, y - 6); ctx.lineTo(W / 2 - hw - s1, y); ctx.lineTo(W / 2 - hw, y + 6); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(W / 2 + hw, y + 8); ctx.lineTo(W / 2 + hw + s2, y + 14); ctx.lineTo(W / 2 + hw, y + 20); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    },
+    icon(cx, cy, s) {
+      ctx.strokeStyle = '#bae6fd'; ctx.lineWidth = 2; ctx.lineCap = 'round';
+      for (let k = 0; k < 6; k++) {
+        const a = k * Math.PI / 3, c = Math.cos(a), si = Math.sin(a);
+        line(cx, cy, cx + c * s * 0.42, cy + si * s * 0.42);
+        const bx = cx + c * s * 0.26, by = cy + si * s * 0.26;
+        for (const d of [-0.7, 0.7]) line(bx, by, bx + Math.cos(a + d) * s * 0.13, by + Math.sin(a + d) * s * 0.13);
+      }
+      ctx.lineCap = 'butt';
+    },
+    // Best when a ball is on the opponent's half heading at them: they're stuck playing squash.
+    // Careless CPUs (Easy, Medium) sometimes blunder into Frostbite.
+    aiWants(p) {
+      if (this.wall) return !diff().aiCareful && Math.random() < 0.15;
+      return balls.some(b => b.state === 'live' && onSideOf(b, opp(p)) && Math.sign(b.vx) === towardDir(opp(p))); },
+  },
+
+  // ---------------- BOMB ----------------
+  {
+    id: 'bomb', name: 'Bomb', color: '#f97316', cost: 35, cooldown: 8, speed: 430, radius: 13,
+    desc: 'Bounces like a ball. Touch it and it explodes: you lose a point. Hit it with your paddle\'s edge to send it back!',
+    bombs: [],                                    // { x, y, vx, vy, r, owner, life }
+    reset() { this.bombs = []; },
+    canCast(p) { return this.bombs.some(b => b.owner === p && !b.barrage) ? 'Bomb already out' : true; },
+    // A third Bomb in a row backfires into the Bomb Barrage mini-game.
+    backfire(p) {
+      if (!(p.streakId === 'bomb' && p.streakCount >= 2)) return null;
+      startBarrage(p);
+      return 'paid';
+    },
+    badge(p) { return { filled: p.streakId === 'bomb' ? p.streakCount : 0, total: 3, color: '#ef4444' }; },
+    cast(p) {
+      const dir = p === left ? 1 : -1, a = (Math.random() * 2 - 1) * 0.4, r = this.radius;
+      this.bombs.push({
+        x: p === left ? p.x + PADDLE.w + r + 2 : p.x - r - 2, y: p.y + PADDLE.h / 2,
+        vx: Math.cos(a) * this.speed * dir, vy: Math.sin(a) * this.speed, r, owner: p, life: 12
+      });
+      tone(200, 0.15, 'sawtooth', 0.04); tone(320, 0.1, 'square', 0.03, 0.08);
+    },
+    update(dt) {
+      for (let i = this.bombs.length - 1; i >= 0; i--) {
+        const bomb = this.bombs[i];
+        bomb.life -= dt;
+        const steps = Math.max(1, Math.ceil(Math.hypot(bomb.vx, bomb.vy) * dt / 5)), h = dt / steps;
+        let gone = false;
+        for (let s = 0; s < steps && !gone; s++) {
+          moveBody(bomb, h);
+          for (const p of [left, right]) {
+            const toward = Math.sign(bomb.vx) === towardDir(p);
+            if (!toward || !overlapsPaddle(bomb, p)) continue;
+            const rel = paddleRel(p, bomb.y);
+            if (Math.abs(rel) > MANA.edgeZone) { this.deflect(bomb, p, rel); break; }   // edge hit: send it back
+            this.explode(bomb, p); gone = true; break;
+          }
+          if (!gone && (bomb.x < -40 || bomb.x > W + 40)) { burst(Math.max(0, Math.min(W, bomb.x)), bomb.y, '#9ca3af', 12, 150); gone = true; }
+        }
+        if (!gone && bomb.life <= 0) { this.explode(bomb, null); gone = true; }
+        if (gone) this.bombs.splice(i, 1);
+        else recordRicochet(bomb);
+        if (Math.random() < 0.5) particles.push({ x: bomb.x + 10, y: bomb.y - 18, vx: (Math.random() - 0.5) * 60, vy: -Math.random() * 60, life: 0.3, max: 0.3, color: '#fbbf24' });
+        if (mode === 'flip') return;               // a bomb just flipped the pitch (Impossible)
+      }
+    },
+    // Hit with the edge of a paddle, a bomb ricochets back towards the other player, a bit faster.
+    deflect(bomb, p, rel) {
+      const side = -towardDir(p), sp = Math.min(this.speed * 1.6, Math.hypot(bomb.vx, bomb.vy) * 1.15);
+      const a = rel * Math.PI * 0.3;
+      bomb.vx = Math.cos(a) * sp * side; bomb.vy = Math.sin(a) * sp;
+      bomb.x = p === left ? p.x + PADDLE.w + bomb.r : p.x - bomb.r;
+      bomb.life = Math.max(bomb.life, 5);
+      bomb.deflected = true;
+      startRicochet(bomb);
+      burst(bomb.x, bomb.y, p.color, 16, 260);
+      popup('DEFLECTED!', p === left ? p.x + 80 : p.x - 70, bomb.y - 24, '#fbbf24', 16);
+      tone(700, 0.06, 'square', 0.05); tone(1000, 0.08, 'triangle', 0.04, 0.04);
+    },
+    explode(bomb, victim) {
+      burst(bomb.x, bomb.y, '#f97316', 40, 420);
+      burst(bomb.x, bomb.y, '#fde047', 25, 300);
+      burst(bomb.x, bomb.y, '#6b7280', 20, 200);
+      shake = 0.45; flash = 1;
+      [110, 80, 60].forEach((f, i) => tone(f, 0.25, 'sawtooth', 0.06, i * 0.05));
+      if (!victim) return;
+      if (bomb.barrage) { if (minigame && minigame.onBarrageHit) minigame.onBarrageHit(victim); return; }
+      if (victim !== bomb.owner) magicShow(bomb.owner);   // only a bomb that hits its target pays
+      losePoint(victim, 'bomb');
+    },
+    drawAbove() {
+      for (const b of this.bombs) drawRicochetTrail(b);
+      for (const b of this.bombs) {
+        ctx.save();
+        ctx.translate(b.x, b.y);
+        ctx.rotate(Math.sin(clock * 6 + b.life) * 0.3);
+        // fuse
+        ctx.strokeStyle = '#d6b98c'; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.moveTo(7, -b.r - 2); ctx.quadraticCurveTo(14, -b.r - 4, 11, -b.r - 11); ctx.stroke();
+        // spark
+        ctx.shadowColor = '#fbbf24'; ctx.shadowBlur = 14;
+        ctx.fillStyle = Math.random() < 0.5 ? '#fde047' : '#fb923c';
+        circle(11, -b.r - 11, 2.5 + Math.random() * 2.5); ctx.fill();
+        ctx.shadowBlur = 0;
+        // cap
+        ctx.fillStyle = '#4b5563'; ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5;
+        ctx.save(); ctx.rotate(0.5);
+        ctx.fillRect(-4, -b.r - 5, 8, 7); ctx.strokeRect(-4, -b.r - 5, 8, 7);
+        ctx.restore();
+        // body
+        ctx.fillStyle = '#111'; circle(0, 0, b.r); ctx.fill();
+        ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.fillStyle = 'rgba(255,255,255,0.4)';
+        ctx.beginPath(); ctx.ellipse(-4, -5, 4.5, 2.5, -0.6, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }
+    },
+    icon(cx, cy, s) {
+      ctx.strokeStyle = '#d6b98c'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(cx + s * 0.12, cy - s * 0.2); ctx.quadraticCurveTo(cx + s * 0.3, cy - s * 0.3, cx + s * 0.28, cy - s * 0.4); ctx.stroke();
+      ctx.fillStyle = '#fbbf24'; circle(cx + s * 0.28, cy - s * 0.4, s * 0.07); ctx.fill();
+      ctx.fillStyle = '#111'; circle(cx - s * 0.03, cy + s * 0.06, s * 0.28); ctx.fill();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+    },
+    aiWants(p) {
+      if (diff().aiCareful && p.streakId === 'bomb' && p.streakCount >= 2) return false;   // don't backfire
+      return balls.some(b => b.state === 'live' && Math.sign(b.vx) === towardDir(opp(p))) || Math.random() < 0.3;
+    },
+  },
+
+  // ---------------- FIREBALL ----------------
+  {
+    id: 'fire', name: 'Fireball', color: '#f43f5e', cost: 30, cooldown: 9, speed: 450, radius: 12,
+    desc: 'A bouncing fireball. Whoever it touches burns out (no points lost). Three in a row sets your own half alight!',
+    balls: [],                                    // { x, y, vx, vy, r, owner, life }
+    halfTime: 12,                                 // how long a half burns after three Fireballs in a row
+    burning: new Map(),                           // player -> seconds their half keeps burning
+    reset() { this.balls = []; this.burning = new Map(); },
+    halfBurning(p) { return (this.burning.get(p) || 0) > 0; },
+    canCast(p) { return this.balls.some(f => f.owner === p) ? 'Fireball already out' : true; },
+    badge(p) { return { filled: p.streakId === 'fire' ? p.streakCount : 0, total: 3, color: '#fb923c' }; },
+    cast(p) {
+      if (p.streakCount >= 3) {
+        // Third Fireball in a row: it still flies, but the caster's own half catches fire.
+        p.streakId = null; p.streakCount = 0;
+        this.burning.set(p, this.halfTime);
+        popup('YOUR HALF IS ON FIRE!', sideX(p), 185, '#fb923c', 20);
+        for (let y = 20; y < H; y += 40) burst(p === left ? W / 4 : W * 3 / 4, y, '#f97316', 6, 220);
+        tone(120, 0.5, 'sawtooth', 0.05); tone(60, 0.6, 'triangle', 0.05, 0.1);
+      }
+      const dir = p === left ? 1 : -1, a = (Math.random() * 2 - 1) * 0.4, r = this.radius;
+      this.balls.push({
+        x: p === left ? p.x + PADDLE.w + r + 2 : p.x - r - 2, y: p.y + PADDLE.h / 2,
+        vx: Math.cos(a) * this.speed * dir, vy: Math.sin(a) * this.speed, r, owner: p, life: 12
+      });
+      tone(180, 0.3, 'sawtooth', 0.04); tone(90, 0.3, 'triangle', 0.05, 0.05);
+    },
+    update(dt) {
+      // Burning halves: a ball that enters one catches fire.
+      for (const [p, s] of this.burning) {
+        if (s <= 0) continue;
+        const left_ = Math.max(0, s - dt);
+        this.burning.set(p, left_);
+        if (left_ === 0) {
+          for (const b of balls) if (b.onFire === p) b.onFire = null;
+          popup('THE FIRE IS OUT', sideX(p), 185, COLORS.text, 16);
+          continue;
+        }
+        for (const b of balls) {
+          if (b.state === 'live' && !b.onFire && onSideOf(b, p)) {
+            b.onFire = p;                             // only burns the owner of this half
+            burst(b.x, b.y, '#f97316', 14, 200);
+            tone(220, 0.15, 'sawtooth', 0.03);
+          }
+        }
+        if (Math.random() < dt * 30) {                // flames licking up from the bottom of the half
+          const x = (p === left ? 0 : W / 2) + Math.random() * W / 2;
+          particles.push({ x, y: H - 4, vx: (Math.random() - 0.5) * 30, vy: -90 - Math.random() * 120, life: 0.6, max: 0.6,
+                           color: ['#fde047', '#fb923c', '#ef4444'][Math.floor(Math.random() * 3)] });
+        }
+      }
+      for (const b of balls) {
+        if (b.onFire && b.state === 'live' && !isHidden(b)) {
+          particles.push({ x: b.x + (Math.random() - 0.5) * 8, y: b.y + (Math.random() - 0.5) * 8,
+                           vx: -b.vx * 0.1 + (Math.random() - 0.5) * 30, vy: -40 - Math.random() * 40, life: 0.3, max: 0.3,
+                           color: ['#fde047', '#fb923c', '#ef4444'][Math.floor(Math.random() * 3)] });
+        }
+      }
+      for (let i = this.balls.length - 1; i >= 0; i--) {
+        const f = this.balls[i];
+        f.life -= dt;
+        const steps = Math.max(1, Math.ceil(this.speed * dt / 5)), h = dt / steps;
+        let gone = false;
+        for (let s = 0; s < steps && !gone; s++) {
+          moveBody(f, h);
+          for (const p of [left, right]) {
+            if (Math.sign(f.vx) === towardDir(p) && overlapsPaddle(f, p)) { this.ignite(f, p); gone = true; break; }
+          }
+          if (!gone && (f.x < -40 || f.x > W + 40)) { burst(Math.max(0, Math.min(W, f.x)), f.y, '#78716c', 12, 150); gone = true; }
+        }
+        if (!gone && f.life <= 0) { this.ignite(f, null); gone = true; }
+        if (gone) { this.balls.splice(i, 1); continue; }
+        recordRicochet(f);
+        for (let k = 0; k < 2; k++) {                 // flame trail
+          particles.push({ x: f.x + (Math.random() - 0.5) * 10, y: f.y + (Math.random() - 0.5) * 10,
+                           vx: -f.vx * 0.15 + (Math.random() - 0.5) * 40, vy: -f.vy * 0.15 - 30 - Math.random() * 40,
+                           life: 0.35, max: 0.35, color: ['#fde047', '#fb923c', '#ef4444'][Math.floor(Math.random() * 3)] });
+        }
+      }
+    },
+    ignite(f, victim) {
+      burst(f.x, f.y, '#f97316', 35, 380);
+      burst(f.x, f.y, '#fde047', 25, 260);
+      shake = Math.max(shake, 0.25);
+      tone(140, 0.35, 'sawtooth', 0.05); tone(70, 0.4, 'triangle', 0.05, 0.05);
+      if (victim) burnOut(victim);
+      if (victim && victim !== f.owner) magicShow(f.owner);   // only a fireball that hits its target pays
+    },
+    // A burning ball reached the paddle of the player whose half is on fire.
+    paddleHit(b, p, edge) {
+      if (b.onFire !== p) return;
+      if (edge) {
+        b.onFire = null;
+        burst(b.x, b.y, '#bae6fd', 16, 220);
+        popup('EXTINGUISHED!', p === left ? p.x + 90 : p.x - 80, b.y - 26, '#7dd3fc', 15);
+        tone(1200, 0.12, 'sine', 0.04);
+      } else {
+        burst(b.x, b.y, '#f97316', 25, 300);
+        burnOut(p);
+      }
+    },
+    drawBelow() {
+      for (const [p, s] of this.burning) {
+        if (s <= 0) continue;
+        const x0 = p === left ? 0 : W / 2, a = Math.min(1, s) * (0.14 + Math.sin(clock * 9) * 0.03);
+        const g = ctx.createLinearGradient(0, H, 0, 0);
+        g.addColorStop(0, `rgba(249,115,22,${a * 2.2})`); g.addColorStop(0.35, `rgba(239,68,68,${a})`); g.addColorStop(1, `rgba(239,68,68,${a * 0.3})`);
+        ctx.fillStyle = g; ctx.fillRect(x0, 0, W / 2, H);
+        ctx.fillStyle = `rgba(251,146,60,${Math.min(1, s) * 0.8})`;          // flame tongues along the bottom
+        ctx.beginPath(); ctx.moveTo(x0, H);
+        for (let k = 0; k <= 24; k++) {
+          const x = x0 + k * W / 48, hh = 14 + 10 * Math.abs(Math.sin(clock * 7 + k * 1.7));
+          ctx.lineTo(x, H - (k % 2 ? hh : 4));
+        }
+        ctx.lineTo(x0 + W / 2, H); ctx.closePath(); ctx.fill();
+        text(`HALF ON FIRE  ${Math.ceil(s)}s`, x0 + W / 4, 128, 14, '#fdba74', 800);
+      }
+    },
+    drawAbove() {
+      for (const f of this.balls) drawRicochetTrail(f);
+      for (const f of this.balls) {
+        const g = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.r * 2.6);
+        g.addColorStop(0, 'rgba(253,224,71,0.9)'); g.addColorStop(0.4, 'rgba(249,115,22,0.6)'); g.addColorStop(1, 'rgba(239,68,68,0)');
+        ctx.fillStyle = g; circle(f.x, f.y, f.r * 2.6); ctx.fill();
+        const flick = 1 + Math.sin(clock * 30 + f.life * 7) * 0.08;
+        ctx.fillStyle = '#fb923c'; circle(f.x, f.y, f.r * flick); ctx.fill();
+        ctx.fillStyle = '#fef3c7'; circle(f.x - 2, f.y - 2, f.r * 0.5); ctx.fill();
+      }
+    },
+    icon(cx, cy, s) {
+      ctx.fillStyle = '#ef4444';
+      ctx.beginPath(); ctx.moveTo(cx - s * 0.25, cy + s * 0.25);
+      ctx.quadraticCurveTo(cx - s * 0.32, cy - s * 0.1, cx, cy - s * 0.42);
+      ctx.quadraticCurveTo(cx + s * 0.32, cy - s * 0.1, cx + s * 0.25, cy + s * 0.25); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#fb923c'; circle(cx, cy + s * 0.1, s * 0.2); ctx.fill();
+      ctx.fillStyle = '#fde047'; circle(cx, cy + s * 0.12, s * 0.1); ctx.fill();
+    },
+    aiWants(p) {
+      if (diff().aiCareful && p.streakId === 'fire' && p.streakCount >= 2) return false;   // don't set its own half alight
+      return balls.some(b => b.state === 'live' && Math.sign(b.vx) === towardDir(opp(p))) || Math.random() < 0.3;
+    },
+  },
+
+  // ---------------- INVISI-BALL ----------------
+  {
+    id: 'invis', name: 'Invisi-Ball', color: '#c084fc', cost: 30, cooldown: 10, duration: 6, paysOnCast: true,
+    desc: 'Hit balls vanish on your opponent\'s side (fresh serves stay visible). Only bounces off the top and bottom give them away.',
+    timers: new Map(),                            // caster -> seconds left
+    reset() { this.timers = new Map(); },
+    active(p) { return (this.timers.get(p) || 0) > 0; },
+    canCast(p) { return this.active(p) ? 'Already active' : true; },
+    cast(p) {
+      this.timers.set(p, this.duration);
+      tone(700, 0.2, 'sine', 0.05); tone(1050, 0.25, 'sine', 0.04, 0.1);
+      if (this.active(left) && this.active(right)) startRoulette();   // both sides invisible
+    },
+    update(dt) { for (const [p, t] of this.timers) this.timers.set(p, Math.max(0, t - dt)); },
+    hidesBall(b, x) {
+      if (!b.touched) return false;               // a fresh serve stays visible until someone hits it
+      return (this.active(left) && x > W / 2) || (this.active(right) && x < W / 2);
+    },
+    drawBelow() {                                 // a faint tint shows which half is hidden
+      ctx.fillStyle = 'rgba(192,132,252,0.07)';
+      if (this.active(left)) ctx.fillRect(W / 2, 0, W / 2, H);
+      if (this.active(right)) ctx.fillRect(0, 0, W / 2, H);
+    },
+    icon(cx, cy, s) {
+      ctx.strokeStyle = '#d8b4fe'; ctx.lineWidth = 2; ctx.setLineDash([3, 3]);
+      circle(cx, cy + 2, s * 0.28); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.strokeStyle = '#f5d0fe'; ctx.lineWidth = 1.5;
+      const sx = cx + s * 0.28, sy = cy - s * 0.28;
+      line(sx - 4, sy, sx + 4, sy); line(sx, sy - 4, sx, sy + 4);
+    },
+    // Cast just after returning, while the ball is still on the caster's side heading over.
+    aiWants(p) { return balls.some(b => b.state === 'live' && onSideOf(b, p) && Math.sign(b.vx) === towardDir(opp(p))); },
+  },
+
+  // ---------------- GUN ----------------
+  // The bullet homes in on the other paddle and always hits it. If an Ice Wall blocks it, it
+  // ricochets (leaving a red dotted trail) off every surface on the shooter's side, including the
+  // shooter's own paddle and end, until the wall melts. Then it homes in again.
+  {
+    id: 'gun', name: 'Gun', color: '#facc15', cost: 45, cooldown: 14, speed: 760, freezeTime: 2.5, paysOnCast: true,
+    stat: 'Freezes for 2.5s',
+    desc: 'A giant bullet that always hits and freezes the other paddle. Ice Walls make it ricochet.',
+    bullets: [],                                  // { x, y, vx, vy, r, owner, target, ricochet, path, life }
+    guns: [],                                     // gun sprites on screen: { p, t }
+    reset() { this.bullets = []; this.guns = []; },
+    canCast(p) { return this.bullets.some(b => b.owner === p) ? 'Bullet still flying' : true; },
+    // Drawing on someone whose gun is out (bullet flying, or fired in the last moment) starts a Shootout.
+    drawn(p) { return this.bullets.some(b => b.owner === p) || (p.gunDrawn || 0) > 0; },
+    backfire(p) {
+      if (!this.drawn(opp(p))) return null;
+      this.bullets = []; this.guns = [];
+      startShootout(p);
+      return 'paid';
+    },
+    muzzle(p) { return { x: p === left ? p.x + PADDLE.w + 64 : p.x - 64, y: p.y + PADDLE.h / 2 - 3 }; },
+    cast(p) {
+      const m = this.muzzle(p), dir = p === left ? 1 : -1;
+      this.guns.push({ p, t: 0 });
+      p.gunDrawn = SHOOTOUT.drawWindow;
+      this.bullets.push({ x: m.x, y: m.y, vx: this.speed * dir, vy: 0, r: 10, owner: p, target: opp(p), ricochet: false, path: [], life: 15 });
+      burst(m.x, m.y, '#fde047', 20, 280);
+      shake = Math.max(shake, 0.15);
+      tone(70, 0.2, 'sawtooth', 0.09); tone(140, 0.08, 'square', 0.06); tone(45, 0.3, 'triangle', 0.08, 0.02);
+    },
+    update(dt) {
+      for (let i = this.guns.length - 1; i >= 0; i--) if ((this.guns[i].t += dt) > 0.9) this.guns.splice(i, 1);
+      const ice = spellById('ice');
+      for (let i = this.bullets.length - 1; i >= 0; i--) {
+        const b = this.bullets[i];
+        b.life -= dt;
+        if (!(b.ricochet && ice.wall)) {
+          // Home in on the centre of the target paddle.
+          const tx = b.target.x + PADDLE.w / 2, ty = b.target.y + PADDLE.h / 2;
+          const a = Math.atan2(ty - b.y, tx - b.x), k = Math.min(1, dt * 10);
+          b.vx += (Math.cos(a) * this.speed - b.vx) * k;
+          b.vy += (Math.sin(a) * this.speed - b.vy) * k;
+          const sp = Math.hypot(b.vx, b.vy) || 1;
+          b.vx *= this.speed / sp; b.vy *= this.speed / sp;
+        }
+        const steps = Math.max(1, Math.ceil(this.speed * dt / 5)), h = dt / steps;
+        let gone = false;
+        for (let s = 0; s < steps && !gone; s++) {
+          const sx = Math.sign(b.vx);
+          if (moveBody(b, h)) this.ping(b);
+          if (ice.wall && Math.sign(b.vx) !== sx) { b.ricochet = true; this.ping(b); }   // bounced off the ice
+          if (b.x < b.r) { b.x = b.r; b.vx = Math.abs(b.vx); this.ping(b); }             // end zones
+          else if (b.x > W - b.r) { b.x = W - b.r; b.vx = -Math.abs(b.vx); this.ping(b); }
+          const o = b.owner;                                                                // shooter's own paddle
+          if (Math.sign(b.vx) === towardDir(o) && overlapsPaddle(b, o)) {
+            b.vx = -b.vx; b.x = o === left ? o.x + PADDLE.w + b.r : o.x - b.r; this.ping(b);
+          }
+          if (overlapsPaddle(b, b.target)) { this.hit(b); gone = true; }
+        }
+        if (!gone && b.life <= 0) gone = true;
+        if (gone) { this.bullets.splice(i, 1); continue; }
+        if (b.ricochet) { b.path.push({ x: b.x, y: b.y }); if (b.path.length > 600) b.path.shift(); }
+      }
+    },
+    ping(b) {
+      if (!spellById('ice').wall) return;
+      b.ricochet = true;
+      burst(b.x, b.y, '#fde047', 8, 200);
+      tone(2600, 0.06, 'triangle', 0.04); tone(1800, 0.1, 'triangle', 0.03, 0.03);
+    },
+    hit(b) {
+      const p = b.target;
+      p.frozen = this.freezeTime;
+      burst(b.x, b.y, '#bae6fd', 30, 320);
+      burst(b.x, b.y, '#fde047', 15, 240);
+      shake = Math.max(shake, 0.3);
+      popup('FROZEN!', p === left ? p.x + 70 : p.x - 60, p.y + PADDLE.h / 2 - 30, '#7dd3fc', 22);
+      tone(1500, 0.2, 'triangle', 0.05); tone(900, 0.3, 'triangle', 0.04, 0.08);
+    },
+    drawAbove() {
+      // Red dotted trail of a ricocheting bullet
+      for (const b of this.bullets) {
+        if (b.path.length < 2) continue;
+        ctx.strokeStyle = 'rgba(239,68,68,0.9)'; ctx.lineWidth = 3; ctx.setLineDash([6, 8]);
+        ctx.beginPath(); ctx.moveTo(b.path[0].x, b.path[0].y);
+        for (const q of b.path) ctx.lineTo(q.x, q.y);
+        ctx.lineTo(b.x, b.y); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      // Guns
+      for (const g of this.guns) {
+        const p = g.p, alpha = g.t < 0.7 ? 1 : Math.max(0, 1 - (g.t - 0.7) / 0.2);
+        const recoil = g.t < 0.15 ? -10 * (1 - g.t / 0.15) : 0;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.translate(p === left ? p.x + PADDLE.w + 8 : p.x - 8, p.y + PADDLE.h / 2);
+        if (p === right) ctx.scale(-1, 1);
+        ctx.translate(recoil, 0);
+        ctx.fillStyle = '#27272a';                                  // grip
+        ctx.beginPath(); ctx.moveTo(4, 2); ctx.lineTo(20, 2); ctx.lineTo(14, 30); ctx.lineTo(-2, 30); ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = '#27272a'; ctx.lineWidth = 2.5;             // trigger guard
+        ctx.beginPath(); ctx.arc(24, 8, 6, 0, Math.PI); ctx.stroke();
+        ctx.fillStyle = '#3f3f46'; roundRect(0, -8, 56, 14, 3); ctx.fill();    // barrel
+        ctx.fillStyle = '#71717a'; roundRect(2, -13, 48, 8, 2); ctx.fill();    // slide
+        ctx.fillStyle = '#a1a1aa'; ctx.fillRect(44, -16, 3, 4);                // sight
+        if (g.t < 0.12) {                                            // muzzle flash
+          ctx.fillStyle = '#fde047'; ctx.shadowColor = '#fbbf24'; ctx.shadowBlur = 25;
+          ctx.beginPath();
+          for (let k = 0; k < 10; k++) {
+            const a = k * Math.PI / 5, r = k % 2 ? 7 : 20;
+            ctx.lineTo(60 + 8 + Math.cos(a) * r, -1 + Math.sin(a) * r);
+          }
+          ctx.closePath(); ctx.fill(); ctx.shadowBlur = 0;
+        }
+        ctx.restore();
+      }
+      // Bullets
+      for (const b of this.bullets) {
+        ctx.save();
+        ctx.translate(b.x, b.y);
+        ctx.rotate(Math.atan2(b.vy, b.vx));
+        const sg = ctx.createLinearGradient(-80, 0, -24, 0);
+        sg.addColorStop(0, 'rgba(253,224,71,0)'); sg.addColorStop(1, 'rgba(253,224,71,0.55)');
+        ctx.fillStyle = sg; ctx.fillRect(-80, -6, 56, 12);          // speed streak
+        const cg = ctx.createLinearGradient(0, -10, 0, 10);
+        cg.addColorStop(0, '#fde68a'); cg.addColorStop(0.5, '#d4a017'); cg.addColorStop(1, '#8a6a10');
+        ctx.fillStyle = cg; roundRect(-26, -10, 30, 20, 3); ctx.fill();          // brass casing
+        ctx.fillStyle = '#92400e'; ctx.fillRect(-28, -11, 4, 22);                // rim
+        const tg = ctx.createLinearGradient(0, -10, 0, 10);
+        tg.addColorStop(0, '#fdba74'); tg.addColorStop(1, '#9a3412');
+        ctx.fillStyle = tg;                                                       // copper tip
+        ctx.beginPath(); ctx.moveTo(3, -10); ctx.quadraticCurveTo(24, -9, 30, 0); ctx.quadraticCurveTo(24, 9, 3, 10); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.fillRect(-22, -7, 22, 3);  // shine
+        ctx.restore();
+      }
+    },
+    icon(cx, cy, s) {
+      ctx.fillStyle = '#a1a1aa';
+      roundRect(cx - s * 0.36, cy - s * 0.2, s * 0.72, s * 0.17, 2); ctx.fill();
+      ctx.fillStyle = '#71717a';
+      ctx.beginPath(); ctx.moveTo(cx - s * 0.3, cy - s * 0.04); ctx.lineTo(cx - s * 0.1, cy - s * 0.04);
+      ctx.lineTo(cx - s * 0.16, cy + s * 0.32); ctx.lineTo(cx - s * 0.36, cy + s * 0.32); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#facc15'; circle(cx + s * 0.42, cy - s * 0.12, s * 0.06); ctx.fill();
+    },
+    // Best when a ball is on its way to the opponent: a frozen paddle can't reach it.
+    aiWants(p) {
+      if (this.drawn(opp(p))) return Math.random() < SHOOTOUT.cpuAccepts[diffIndex];   // call the shootout?
+      return balls.some(b => b.state === 'live' && Math.sign(b.vx) === towardDir(opp(p)));
+    },
+  },
+];
+const spellById = id => SPELLS.find(s => s.id === id);
+
+// ---------- Mana & casting ----------
+function resetCaster(p) {
+  p.mana = MANA.start; p.heat = 0; p.flow = 0; p.burnout = 0;
+  p.cooldowns = {}; p.sel = p.sel || 0; p.msg = ''; p.msgTimer = 0; p.castFlash = 0;
+  p.streakId = null; p.streakCount = 0;   // the spell cast last, and how many times in a row
+  p.frozen = 0;                           // seconds the paddle stays frozen (Gun)
+  p.gunDrawn = 0;                         // seconds left in which drawing on this player starts a Shootout
+}
+function gainMana(p, amount) { p.mana = Math.min(MANA.max, p.mana + amount); }
+// Force a player into Burnout (Fireball, Frostbite).
+function burnOut(p) {
+  p.burnout = MANA.burnoutTime;
+  p.heat = Math.max(p.heat, MANA.burnoutAt);
+  popup('BURNT OUT!', sideX(p), 215, '#ef4444', 22);
+  tone(90, 0.4, 'sawtooth', 0.05);
+}
+// Magic show: a spell that lands earns cash. Your Flow pips are the size of the audience.
+const MAGIC_SHOW = { base: 5, perPip: 6 };                // $5 to an empty room ... $35 to a full house
+function magicShow(p) {
+  if (!p) return;
+  const cash = MAGIC_SHOW.base + MAGIC_SHOW.perPip * p.flow;
+  p.cash += cash;
+  popup(`MAGIC SHOW +$${cash}`, sideX(p), 300, '#4ade80', 15);
+  tone(1400, 0.05, 'square', 0.03); tone(1900, 0.08, 'square', 0.03, 0.05);
+}
+// Anything that ricochets (except the balls) leaves a red dotted trail, like a ricocheting bullet.
+function startRicochet(o) { if (!o.ricochet) { o.ricochet = true; o.path = [{ x: o.x, y: o.y }]; } }
+function recordRicochet(o) {
+  if (!o.ricochet) return;
+  o.path.push({ x: o.x, y: o.y });
+  if (o.path.length > 400) o.path.shift();
+}
+function drawRicochetTrail(o) {
+  if (!o.ricochet || o.path.length < 2) return;
+  ctx.strokeStyle = 'rgba(239,68,68,0.9)'; ctx.lineWidth = 3; ctx.setLineDash([6, 8]);
+  ctx.beginPath(); ctx.moveTo(o.path[0].x, o.path[0].y);
+  for (const q of o.path) ctx.lineTo(q.x, q.y);
+  ctx.lineTo(o.x, o.y); ctx.stroke();
+  ctx.setLineDash([]);
+}
+function spellCost(p, s) { return Math.round(s.cost * (1 + p.heat / MANA.heatSurcharge)); }
+function castProblem(p, s) {
+  if (p.burnout > 0) return 'Burnout!';
+  if ((p.cooldowns[s.id] || 0) > 0) return 'Cooling down';
+  if (p.mana < spellCost(p, s)) return 'Not enough mana';
+  const ok = s.canCast ? s.canCast(p) : true;
+  return ok === true ? null : (ok || 'Not now');
+}
+function tryCast(p, s) {
+  const problem = castProblem(p, s);
+  if (problem) {
+    p.msg = problem; p.msgTimer = 1.2;
+    tone(140, 0.12, 'square', 0.04);
+    return false;
+  }
+  // Some casts backfire into a mini-game instead.
+  const backfire = s.backfire ? s.backfire(p) : null;
+  if (backfire === 'free') { p.streakId = null; p.streakCount = 0; return true; }
+  const cost = spellCost(p, s);
+  p.mana -= cost;
+  p.heat = Math.min(130, p.heat + cost * MANA.heatPerMana);
+  p.cooldowns[s.id] = s.cooldown;
+  p.castFlash = 0.4;
+  if (backfire === 'paid') {
+    p.streakId = null; p.streakCount = 0;
+  } else {
+    p.streakCount = p.streakId === s.id ? p.streakCount + 1 : 1;
+    p.streakId = s.id;
+    s.cast(p);
+    popup(s.name.toUpperCase() + '!', sideX(p), 150, s.color, 24);
+    if (s.paysOnCast) magicShow(p);      // Ice Wall, Invisi-Ball and Gun pay just for casting them
+  }
+  if (p.heat >= MANA.burnoutAt) {
+    p.burnout = MANA.burnoutTime;
+    popup('BURNOUT', sideX(p), 185, '#ef4444', 20);
+    tone(90, 0.4, 'sawtooth', 0.05, 0.15);
+  }
+  return true;
+}
+function cycleSpell(p, step) {
+  p.sel = (p.sel + step + SPELLS.length) % SPELLS.length;
+  tone(600, 0.03, 'square', 0.03);
+}
+function updateCaster(p, dt) {
+  p.heat = Math.max(0, p.heat - MANA.heatDecay * dt);
+  p.frozen = Math.max(0, p.frozen - dt);
+  p.gunDrawn = Math.max(0, (p.gunDrawn || 0) - dt);
+  if (p.burnout > 0) p.burnout = Math.max(0, p.burnout - dt);
+  else {
+    const behind = Math.max(0, opp(p).score - p.score);
+    gainMana(p, (MANA.regen + Math.min(MANA.comebackMax, behind * MANA.comebackRegen)) * dt);
+  }
+  for (const id in p.cooldowns) p.cooldowns[id] = Math.max(0, p.cooldowns[id] - dt);
+  p.msgTimer = Math.max(0, p.msgTimer - dt);
+  p.castFlash = Math.max(0, p.castFlash - dt);
+}
+// Is ball b hidden (optionally: at position x, used for its trail)?
+function isHidden(b, x = b.x) {
+  return spellsOn && SPELLS.some(s => s.hidesBall && s.hidesBall(b, x));
+}
+
+// The CPU's spellcasting: a few times a second it may cast whatever suits the moment.
+function aiCast(dt) {
+  aiCastClock -= dt;
+  if (aiCastClock > 0) return;
+  aiCastClock = 0.5;
+  const d = diff(), p = right;
+  if (Math.random() > d.aiCast) return;
+  const options = SPELLS.filter(s =>
+    !castProblem(p, s) &&
+    (!s.aiWants || s.aiWants(p)) &&
+    (!d.aiCareful || p.heat + spellCost(p, s) * MANA.heatPerMana < MANA.burnoutAt));
+  if (!options.length) return;
+  const s = options[Math.floor(Math.random() * options.length)];
+  p.sel = SPELLS.indexOf(s);
+  tryCast(p, s);
+}
+
+// =====================================================================
+// STIMULANTS
+// A second system, completely separate from magic. Stimulants are paid for with Chem (the
+// stimulant version of mana). Injections raise your Dose: go over the limit and you overdose.
+// You can't mix stimulants: one has to clear your system before you take a different one.
+// To add a stimulant, add an entry to STIMULANTS:
+//   id, name, color, cost (Chem), desc, icon(cx, cy, s), use(p)
+//   inject     true if it goes into your system (adds `dose`, can't be mixed)
+//   canUse(p)  optional: true, or a short reason it can't be used right now
+//   aiWants(p) optional: whether the CPU would like to use it now
+// =====================================================================
+const CHEM = {
+  max: 100, start: 20,
+  regen: 1.2,           // Chem per second
+  hitGain: 3,           // Chem for each return
+  doseMax: 100,         // Dose above this: overdose
+  doseDecay: 3,         // Dose leaving your system per second
+  odTime: 3.5,          // seconds an overdosed paddle can't move
+  cancerSpeed: 0.6,     // a cancerous paddle moves at 60% speed
+  cancerShrink: 0.1,    // ...and loses 10% of its size for every point it goes untreated
+  cancerMinSize: 0.3,   // never smaller than 30%
+};
+const ROIDS = {
+  moves: 3,                          // returns the buff lasts
+  ext: [0, 30, 46, 60, 72],          // arm length at each end of the paddle, by size level
+  cancerChance: 0.75,                // pinning again: 75% cancer, 25% even bigger
+};
+const CRACK = {
+  cost: 25, dose: 35,                       // Chem per hit, and Dose (three quick hits = overdose)
+  speeds: [0.45, 0.55, 0.72, 1, 1.3, 1.45], // paddle speed at tier -3 .. +2 (see crackTier)
+  maxLevel: 4,                              // deepest the addiction goes
+  sellBase: 25, pipBonus: 0.6,              // sale price: $25, +60% for each Flow pip ($25 ... $100)
+  rehabPrice: 150, rehabTime: 5,            // dollars, seconds stuck in rehab (plus one point)
+};
+const SPIKE = {
+  cost: 30,                           // Chem
+  splits: 3,                          // how many times the decoy splits off before the trip ends
+  cpuFooled: [0.65, 0.5, 0.38, 0.3],  // chance the CPU chases the decoy instead of the real ball
+};
+const STIMULANTS = [
+  {
+    id: 'roids', name: 'Steroids', color: '#ef4444', cost: 40, inject: true, dose: 60,
+    desc: `Buff arms grow from both ends of your paddle for ${ROIDS.moves} returns. Once per game... pin again and it's 75% cancer, 25% even bigger.`,
+    use(p) {
+      p.roidUses++;
+      if (p.roidUses === 1) {
+        p.roidLevel = 1; p.roidMoves = ROIDS.moves;
+        stimPopup(p, 'PUMPED!', '#ef4444');
+      } else if (Math.random() < ROIDS.cancerChance) {
+        p.roidMoves = 0; p.roidLevel = 0;
+        if (!p.cancer) p.cancerPoints = 0;
+        p.cancer = true;
+        stimPopup(p, 'CANCER! PADDLE SLOWED', '#a3e635');
+        tone(110, 0.5, 'sawtooth', 0.05); tone(80, 0.6, 'sawtooth', 0.04, 0.2);
+        return;
+      } else {
+        p.roidLevel = Math.min(ROIDS.ext.length - 1, Math.max(1, p.roidLevel) + 1); p.roidMoves = ROIDS.moves;
+        stimPopup(p, 'EVEN BIGGER!', '#ef4444');
+      }
+      burst(p.x + PADDLE.w / 2, p.y + PADDLE.h / 2, '#fca5a5', 24, 260);
+      tone(180, 0.15, 'square', 0.05); tone(240, 0.2, 'square', 0.05, 0.1); tone(360, 0.25, 'square', 0.04, 0.2);
+    },
+    icon(cx, cy, s) {                               // syringe
+      ctx.save(); ctx.translate(cx, cy); ctx.rotate(-Math.PI / 4);
+      ctx.fillStyle = '#e2e8f0'; ctx.fillRect(-s * 0.3, -s * 0.1, s * 0.5, s * 0.2);
+      ctx.fillStyle = '#ef4444'; ctx.fillRect(-s * 0.26, -s * 0.06, s * 0.3, s * 0.12);
+      ctx.fillStyle = '#94a3b8'; ctx.fillRect(-s * 0.42, -s * 0.03, s * 0.12, s * 0.06);
+      ctx.fillRect(-s * 0.44, -s * 0.12, s * 0.04, s * 0.24);
+      ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 1.5; line(s * 0.2, 0, s * 0.44, 0);
+      ctx.restore();
+    },
+    aiWants(p) {
+      if (p.roidUses === 0) return balls.some(b => b.state === 'live' && Math.sign(b.vx) === towardDir(p));
+      return !diff().aiCareful && diffIndex === 0 && Math.random() < 0.05;   // only Easy is reckless enough
+    },
+  },
+  {
+    id: 'research', name: 'Research', color: '#34d399', cost: 35, time: 6,
+    desc: 'Fund a research session into a cure for cancer. It takes 1 to 3 sessions to find it (nobody knows how many).',
+    canUse(p) {
+      if (p.research.unlocked) return 'Cure already found';
+      if (p.research.active > 0) return 'Research under way';
+      return true;
+    },
+    use(p) {
+      p.research.active = this.time;
+      stimPopup(p, `RESEARCH SESSION ${p.research.done + 1}`, '#34d399');
+      tone(500, 0.08, 'sine', 0.04); tone(750, 0.1, 'sine', 0.04, 0.08);
+    },
+    icon(cx, cy, s) {                               // flask
+      ctx.fillStyle = '#34d399';
+      ctx.beginPath(); ctx.moveTo(cx - s * 0.08, cy - s * 0.32); ctx.lineTo(cx - s * 0.08, cy - s * 0.05);
+      ctx.lineTo(cx - s * 0.3, cy + s * 0.3); ctx.lineTo(cx + s * 0.3, cy + s * 0.3);
+      ctx.lineTo(cx + s * 0.08, cy - s * 0.05); ctx.lineTo(cx + s * 0.08, cy - s * 0.32); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#064e3b'; circle(cx - s * 0.05, cy + s * 0.16, s * 0.05); ctx.fill(); circle(cx + s * 0.1, cy + s * 0.08, s * 0.035); ctx.fill();
+      ctx.fillStyle = '#e2e8f0'; ctx.fillRect(cx - s * 0.13, cy - s * 0.38, s * 0.26, s * 0.07);
+    },
+    aiWants(p) { return true; },
+  },
+  {
+    id: 'crack', name: 'Crack', color: '#e0f2fe', cost: CRACK.cost, inject: true, dose: CRACK.dose,
+    desc: 'A rush of speed until the next point. Then the crash: each crash leaves you slower, and it takes more crack to get back up.',
+    use(p) {
+      p.crackActive++;
+      const m = crackMult(p);
+      stimPopup(p, m > 1 ? `RUSH! SPEED ${Math.round(m * 100)}%` : `SPEED ${Math.round(m * 100)}%`, '#e0f2fe');
+      burst(p.x + PADDLE.w / 2, p.y + PADDLE.h / 2, '#f8fafc', 20, 300);
+      tone(900, 0.06, 'square', 0.04); tone(1300, 0.08, 'square', 0.03, 0.05);
+    },
+    icon(cx, cy, s) {                               // a little pile of rocks
+      for (const [dx, dy, r] of [[-0.18, 0.12, 0.14], [0.12, 0.14, 0.12], [-0.02, -0.06, 0.15], [0.22, -0.1, 0.09]]) {
+        ctx.fillStyle = '#f1f5f9'; ctx.beginPath();
+        for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3 + dx * 7, rr = s * r * (k % 2 ? 0.8 : 1); ctx.lineTo(cx + dx * s + Math.cos(a) * rr, cy + dy * s + Math.sin(a) * rr); }
+        ctx.fill(); ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 1; ctx.stroke();
+      }
+    },
+    aiWants(p) {
+      if (p.crackL === 0) return diffIndex <= 1 && Math.random() < 0.15;    // only the weaker CPUs try it
+      return crackTier(p) < 0 || (crackTier(p) === 0 && Math.random() < 0.25);
+    },
+  },
+  {
+    id: 'sell', name: 'Sell Crack', color: '#4ade80', cost: CRACK.cost,
+    hidden: p => p.crackL === 0,
+    desc: 'Cook a batch with Chem and sell it. Only addicts can deal. The more Flow pips you have, the better the price.',
+    canUse(p) { return p.crackL > 0 ? true : 'Only addicts can deal'; },
+    use(p) {
+      const cash = crackPrice(p);
+      p.cash += cash;
+      stimPopup(p, `SOLD! +$${cash}`, '#4ade80');
+      tone(1500, 0.05, 'square', 0.04); tone(2000, 0.12, 'square', 0.04, 0.06);
+    },
+    icon(cx, cy, s) {                               // money bag
+      ctx.fillStyle = '#65a30d';
+      ctx.beginPath(); ctx.ellipse(cx, cy + s * 0.1, s * 0.3, s * 0.26, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(cx - s * 0.12, cy - s * 0.12); ctx.lineTo(cx - s * 0.18, cy - s * 0.34); ctx.lineTo(cx + s * 0.18, cy - s * 0.34); ctx.lineTo(cx + s * 0.12, cy - s * 0.12); ctx.fill();
+      text('$', cx, cy + s * 0.12, s * 0.38, '#ecfccb', 900);
+    },
+    aiWants(p) { return p.flow >= 2 || p.chem > 80; },
+  },
+  {
+    id: 'rehab', name: 'Rehab', color: '#f8fafc', cost: 0, price: CRACK.rehabPrice, points: 1,
+    hidden: p => p.crackL === 0,
+    desc: `Kicks the habit for good. Costs $${CRACK.rehabPrice} and a point, and your paddle is stuck in rehab for ${CRACK.rehabTime} seconds.`,
+    canUse(p) {
+      if (p.crackL === 0) return 'Not addicted';
+      if (p.cash < this.price) return `Costs $${this.price}`;
+      if (p.score < this.points) return `Costs ${this.points} point`;
+      return true;
+    },
+    use(p) {
+      p.cash -= this.price; p.score -= this.points;
+      p.crackL = 0; p.crackActive = 0; p.rehab = CRACK.rehabTime;
+      if (p.inSystem === 'crack') { p.dose = 0; p.inSystem = null; }
+      popup(`−${this.points}`, sideX(p), 110, '#f87171', 30);
+      stimPopup(p, 'CHECKED INTO REHAB', '#f8fafc');
+      [400, 500, 600].forEach((f, i) => tone(f, 0.15, 'sine', 0.04, i * 0.12));
+    },
+    icon(cx, cy, s) {                               // a hospital cross
+      ctx.fillStyle = '#f8fafc'; roundRect(cx - s * 0.32, cy - s * 0.32, s * 0.64, s * 0.64, s * 0.1); ctx.fill();
+      ctx.fillStyle = '#ef4444'; ctx.fillRect(cx - s * 0.07, cy - s * 0.22, s * 0.14, s * 0.44); ctx.fillRect(cx - s * 0.22, cy - s * 0.07, s * 0.44, s * 0.14);
+    },
+    aiWants(p) { return true; },
+  },
+  {
+    id: 'spike', name: 'Spike', color: '#facc15', cost: SPIKE.cost,
+    desc: `Lace the ball in your half with a hallucinogen. When your opponent hits it, they start seeing a yellow decoy ball.`,
+    ballFor(p) {                                    // the live ball in your half, nearest your paddle
+      return balls.filter(b => b.state === 'live' && onSideOf(b, p) && b.spikedBy !== p)
+                  .sort((a, b) => Math.abs(a.x - p.x) - Math.abs(b.x - p.x))[0];
+    },
+    canUse(p) { return this.ballFor(p) ? true : 'Ball must be in your half'; },
+    use(p) {
+      const b = this.ballFor(p);
+      b.spikedBy = p;
+      stimPopup(p, 'BALL SPIKED', '#facc15');
+      burst(b.x, b.y, '#facc15', 14, 160); burst(b.x, b.y, '#c084fc', 10, 140);
+      tone(700, 0.08, 'sine', 0.04); tone(1050, 0.1, 'sine', 0.03, 0.06);
+    },
+    icon(cx, cy, s) {                               // a ball with a dropper
+      ctx.fillStyle = '#facc15'; circle(cx - s * 0.08, cy + s * 0.12, s * 0.2); ctx.fill();
+      ctx.fillStyle = '#c084fc'; circle(cx - s * 0.04, cy + s * 0.08, s * 0.06); ctx.fill();
+      ctx.save(); ctx.translate(cx + s * 0.18, cy - s * 0.2); ctx.rotate(0.6);
+      ctx.fillStyle = '#e2e8f0'; ctx.fillRect(-s * 0.05, -s * 0.2, s * 0.1, s * 0.3);
+      ctx.fillStyle = '#334155'; roundRect(-s * 0.07, -s * 0.3, s * 0.14, s * 0.12, 2); ctx.fill();
+      ctx.restore();
+    },
+    aiWants(p) { return !opp(p).trip; },
+  },
+];
+const stimById = id => STIMULANTS.find(s => s.id === id);
+
+// ---------- Spiking: the hallucinated decoy ball ----------
+// Hit a spiked ball and you start tripping. The decoy hides inside the real ball while it is in the
+// spiker's half; when the real ball comes into your half it splits off on its own course. Returning
+// the decoy earns nothing, and letting it past costs nothing: it was never there. After it has
+// split off SPIKE.splits times (or a point is scored), the trip is over.
+function startTrip(victim, b) {
+  victim.trip = { ball: b, armed: false, left: SPIKE.splits,
+                  decoy: { x: b.x, y: b.y, vx: b.vx, vy: b.vy, r: b.r, state: 'live', mode: 'shadow', fools: false } };
+  stimPopup(victim, 'TRIPPING!', '#facc15');
+  [400, 600, 500, 700].forEach((f, i) => tone(f, 0.12, 'sine', 0.03, i * 0.09));
+}
+function endTrip(p, msg) {
+  if (!p.trip) return;
+  p.trip = null;
+  if (msg) stimPopup(p, msg, '#94a3b8');
+}
+function updateTrip(victim, dt) {
+  const trip = victim.trip;
+  if (!trip) return;
+  const b = trip.ball, d = trip.decoy;
+  if (!balls.includes(b)) { endTrip(victim); return; }
+  if (d.mode === 'shadow') {
+    d.x = b.x; d.y = b.y; d.vx = b.vx; d.vy = b.vy;
+    if (b.state !== 'live') return;
+    if (!onSideOf(b, victim)) { trip.armed = true; return; }
+    if (!trip.armed || Math.sign(b.vx) !== towardDir(victim)) return;
+    // The real ball has just come into the victim's half: the decoy splits off.
+    if (trip.left <= 0) { endTrip(victim, 'THE TRIP WEARS OFF'); return; }
+    trip.left--; trip.armed = false;
+    const sp = Math.hypot(b.vx, b.vy), a = Math.atan2(b.vy, Math.abs(b.vx));
+    let na = a + (Math.random() < 0.5 ? -1 : 1) * (0.35 + Math.random() * 0.35);
+    if (Math.abs(na) > 0.95) na = a - Math.sign(na - a) * (0.35 + Math.random() * 0.35);
+    d.vx = Math.cos(na) * sp * Math.sign(b.vx); d.vy = Math.sin(na) * sp;
+    d.mode = 'split';
+    d.fools = vsAI && victim === right && Math.random() < SPIKE.cpuFooled[diffIndex];
+    burst(d.x, d.y, '#facc15', 10, 120);
+    return;
+  }
+  const steps = Math.max(1, Math.ceil(Math.hypot(d.vx, d.vy) * dt / 5)), h = dt / steps;
+  for (let i = 0; i < steps; i++) {
+    d.x += d.vx * h; d.y += d.vy * h;
+    if (d.y < d.r) { d.y = d.r; d.vy = Math.abs(d.vy); }
+    else if (d.y > H - d.r) { d.y = H - d.r; d.vy = -Math.abs(d.vy); }
+    if (d.mode === 'split' && Math.sign(d.vx) === towardDir(victim) && overlapsPaddle(d, victim)) {
+      // Returned: no mana, no Chem, no Flow. It just bounces off.
+      const rel = paddleRel(victim, d.y), sp = Math.hypot(d.vx, d.vy), ang = rel * Math.PI * 0.3;
+      d.vx = Math.cos(ang) * sp * -towardDir(victim); d.vy = Math.sin(ang) * sp;
+      d.x = victim === left ? victim.x + PADDLE.w + d.r : victim.x - d.r;
+      d.mode = 'return';
+      burst(d.x, d.y, '#facc15', 10, 200);
+      tone(victim === left ? 440 : 520, 0.06, 'sine', 0.03);
+    }
+    if (d.mode === 'return' && !onSideOf(d, victim)) {       // fades away in the other half
+      d.mode = 'shadow'; burst(d.x, d.y, 'rgba(250,204,21,0.5)', 8, 80); return;
+    }
+    if (d.x < -d.r * 3 || d.x > W + d.r * 3) {                // let past: it was never there
+      popup('IT WASN\'T REAL', sideX(victim), H / 2, '#facc15', 16);
+      d.mode = 'shadow'; return;
+    }
+  }
+}
+// =====================================================================
+// PAID ACTIONS (the buttons under your cash): things you buy or do, not stimulants.
+//   The Cure: costs dollars, and only exists once your research has found it.
+//   Point Sacrifice: you both lose a point, after a little trip to a cliff.
+// =====================================================================
+const CURE = { price: 100 };
+const PRIZE_MONEY = 20;                       // dollars for every point you score
+function cureProblem(p) {
+  if (!stimsOn) return 'Stimulants are off';
+  if (!p.research.unlocked) return 'Not researched yet';
+  if (!p.cancer) return 'Nothing to cure';
+  if (p.cash < CURE.price) return `Costs $${CURE.price}`;
+  return null;
+}
+function buyCure(p) {
+  const problem = cureProblem(p);
+  if (problem) { p.stimMsg = problem; p.stimMsgTimer = 1.4; tone(140, 0.12, 'square', 0.04); return false; }
+  p.cash -= CURE.price; p.cancer = false; p.cancerPoints = 0;
+  stimPopup(p, `CURED!  −$${CURE.price}`, '#60a5fa');
+  burst(p.x + PADDLE.w / 2, p.y + PADDLE.h / 2, '#93c5fd', 30, 240);
+  [600, 800, 1000].forEach((f, i) => tone(f, 0.12, 'sine', 0.04, i * 0.08));
+  return true;
+}
+function drawCureIcon(cx, cy, s) {               // capsule
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(-Math.PI / 4);
+  ctx.fillStyle = '#60a5fa'; roundRect(-s * 0.34, -s * 0.13, s * 0.34, s * 0.26, s * 0.13); ctx.fill();
+  ctx.fillStyle = '#e2e8f0'; roundRect(0, -s * 0.13, s * 0.34, s * 0.26, s * 0.13); ctx.fill();
+  ctx.restore();
+}
+function sacrificeProblem(p) {
+  if (mode !== 'play') return 'Not now';
+  if (p.score < 1) return 'You need a point';
+  if (opp(p).score < 1) return 'They have no points';
+  return null;
+}
+function trySacrifice(p) {
+  const problem = sacrificeProblem(p);
+  if (problem) { p.stimMsg = problem; p.stimMsgTimer = 1.4; p.msg = problem; p.msgTimer = 1.4; tone(140, 0.12, 'square', 0.04); return false; }
+  startSacrifice(p);
+  return true;
+}
+function drawSacrificeIcon(cx, cy, s) {          // a T of paddles over a cliff edge
+  ctx.fillStyle = '#57534e';
+  ctx.beginPath(); ctx.moveTo(cx - s * 0.45, cy + s * 0.45); ctx.lineTo(cx - s * 0.45, cy + s * 0.2); ctx.lineTo(cx + s * 0.1, cy + s * 0.2);
+  ctx.lineTo(cx + s * 0.2, cy + s * 0.45); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = COLORS.left; ctx.fillRect(cx - s * 0.2, cy - s * 0.2, s * 0.1, s * 0.4);
+  ctx.fillStyle = COLORS.right; ctx.fillRect(cx - s * 0.38, cy - s * 0.3, s * 0.46, s * 0.1);
+}
+// Where the buttons sit (left player's column under the cash in the top-left corner; right player's in the top-right).
+function actionBoxes(p) {
+  const x = p === left ? 6 : W - 58;
+  let y = 54;
+  const next = () => { const b = { x, y, w: 52, h: 40 }; y += 46; return b; };
+  const cure = stimsOn ? next() : null;
+  return { cash: { x, y: 8, w: 52, h: 40 }, cure, sac: next(), court: next() };
+}
+function actionButtons() {
+  const list = [];
+  for (const p of vsAI ? [left] : [left, right]) {
+    const b = actionBoxes(p), s = p === left ? 'L' : 'R';
+    if (b.cure) list.push({ id: 'cure' + s, box: b.cure, hover: () => {}, click: () => buyCure(p) });
+    list.push({ id: 'sac' + s, box: b.sac, hover: () => {}, click: () => trySacrifice(p) });
+    list.push({ id: 'court' + s, box: b.court, hover: () => {}, click: () => tryCourt(p) });
+  }
+  return list;
+}
+function drawActionButtons(p) {
+  const b = actionBoxes(p), keysFor = vsAI ? (p === left ? ['C', 'X', 'V'] : [null, null, null]) : (p === left ? ['C', 'X', 'V'] : [';', "'", 'L']);
+  // Cash, in the very corner
+  const m = b.cash;
+  ctx.fillStyle = 'rgba(5,30,15,0.8)'; roundRect(m.x, m.y, m.w, m.h, 8); ctx.fill();
+  ctx.strokeStyle = 'rgba(74,222,128,0.5)'; ctx.lineWidth = 1.5; ctx.stroke();
+  text('CASH', m.x + 26, m.y + 10, 8, '#86efac', 800);
+  text(`$${p.cash}`, m.x + 26, m.y + 27, p.cash >= 1000 ? 11 : 14, '#4ade80', 900);
+  const one = (box, id, ok, icon, label, key, color) => {
+    if (!box) return;
+    const hov = mouseOver === id + (p === left ? 'L' : 'R');
+    ctx.fillStyle = hov && ok ? 'rgba(51,65,85,0.95)' : 'rgba(15,23,42,0.82)'; roundRect(box.x, box.y, box.w, box.h, 8); ctx.fill();
+    ctx.strokeStyle = ok ? withAlpha(color, 0.8) : 'rgba(148,163,184,0.25)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.globalAlpha = ok ? 1 : 0.4;
+    icon(box.x + box.w / 2, box.y + 15, 20);
+    text(label, box.x + box.w / 2, box.y + 32, 7.5, ok ? color : '#94a3b8', 800);
+    ctx.globalAlpha = 1;
+    if (key) text(key, box.x + box.w - 6, box.y + 7, 8, '#cbd5e1', 900);
+  };
+  one(b.cure, 'cure', !cureProblem(p), drawCureIcon, `CURE $${CURE.price}`, keysFor[0], '#60a5fa');
+  one(b.sac, 'sac', !sacrificeProblem(p), drawSacrificeIcon, 'SACRIFICE', keysFor[1], '#f87171');
+  one(b.court, 'court', !courtProblem(p), drawGavelIcon, `COURT $${COURT.fee}`, keysFor[2], '#fbbf24');
+}
+
+// What the CPU thinks a ball is: if it has fallen for the decoy, it tracks that instead.
+function aiSees(b) {
+  const t = right.trip;
+  return t && t.ball === b && t.decoy.mode === 'split' && t.decoy.fools ? t.decoy : b;
+}
+// Is ball b being hallucinated about (so it looks yellow, like the decoy)?
+const tripTint = b => [left, right].some(p => p.trip && p.trip.ball === b && p.trip.decoy.mode !== 'shadow');
+function drawTrips() {
+  for (const p of [left, right]) {
+    const t = p.trip;
+    if (!t) continue;
+    // A woozy colour wash over the half of the player who's tripping
+    const x0 = p === left ? 0 : W / 2, hue = (clock * 60) % 360;
+    ctx.fillStyle = `hsla(${hue}, 90%, 60%, 0.05)`; ctx.fillRect(x0, 0, W / 2, H);
+    ctx.fillStyle = `hsla(${(hue + 120) % 360}, 90%, 60%, 0.04)`;
+    ctx.fillRect(x0, (Math.sin(clock * 2) * 0.5 + 0.5) * H * 0.6, W / 2, H * 0.4);
+    text(`TRIPPING  ${t.left + (t.decoy.mode === 'shadow' ? 0 : 1)}`, x0 + W / 4, 150, 12, '#fde047', 800);
+    const d = t.decoy;
+    if (d.mode === 'shadow') continue;
+    ctx.shadowColor = '#facc15'; ctx.shadowBlur = 24; ctx.fillStyle = '#facc15';
+    circle(d.x, d.y, d.r); ctx.fill(); ctx.shadowBlur = 0;
+  }
+}
+const stimVisible = (p, s) => !s.hidden || !s.hidden(p);
+const visibleStims = p => STIMULANTS.filter(s => stimVisible(p, s));
+// The selected stimulant (moves on if it has just been hidden, e.g. Sell after rehab).
+function selectedStim(p) {
+  if (!stimVisible(p, STIMULANTS[p.stimSel])) cycleStim(p, 1, true);
+  return STIMULANTS[p.stimSel];
+}
+
+function resetStims(p) {
+  p.chem = CHEM.start; p.dose = 0; p.inSystem = null; p.od = 0;
+  p.stimSel = p.stimSel || 0; p.stimMsg = ''; p.stimMsgTimer = 0; p.stimFlash = 0;
+  p.roidUses = 0; p.roidLevel = 0; p.roidMoves = 0; p.cancer = false; p.cancerPoints = 0;
+  p.research = { active: 0, done: 0, needed: 1 + Math.floor(Math.random() * 3), unlocked: false };
+  p.crackL = 0;          // addiction: how many times the high has worn off (each one makes you slower)
+  p.crackActive = 0;     // hits taken since the last point
+  p.cash = 0; p.rehab = 0;
+  p.trip = null;         // hallucinating a decoy ball (Spike)
+}
+// Crack speed: every hit since the last point is +1, every past crash is -1.
+const crackTier = p => p.crackActive - p.crackL;
+function crackMult(p) {
+  if (!stimsOn || (p.crackL === 0 && p.crackActive === 0)) return 1;
+  const t = Math.max(-3, Math.min(2, crackTier(p)));
+  return CRACK.speeds[t + 3];
+}
+const crackPrice = p => Math.round(CRACK.sellBase * (1 + CRACK.pipBonus * p.flow));
+// A point was scored: every crack high wears off, and the crash deepens the addiction.
+function stimsOnPoint() {
+  if (!stimsOn) return;
+  for (const p of [left, right]) {
+    endTrip(p, p.trip ? 'THE TRIP WEARS OFF' : null);   // a point brings everyone back down
+    if (p.cancer && paddleSize(p) > CHEM.cancerMinSize) {
+      p.cancerPoints++;
+      stimPopup(p, `CANCER SPREADS: SIZE ${Math.round(paddleSize(p) * 100)}%`, '#a3e635');
+    }
+    if (p.crackActive === 0) continue;
+    p.crackActive = 0;
+    p.crackL = Math.min(CRACK.maxLevel, p.crackL + 1);
+    stimPopup(p, `CRASH! SPEED ${Math.round(crackMult(p) * 100)}%`, '#94a3b8');
+    tone(200, 0.3, 'triangle', 0.04); tone(130, 0.4, 'triangle', 0.04, 0.15);
+  }
+}
+// How far the buff arms stick out from each end of the paddle.
+const armExt = p => (stimsOn && p.roidMoves > 0) ? ROIDS.ext[p.roidLevel] : 0;
+// Untreated cancer shrinks the paddle a little more with every point (it grows back once cured).
+const paddleSize = p => stimsOn && p.cancer ? Math.max(CHEM.cancerMinSize, 1 - CHEM.cancerShrink * p.cancerPoints) : 1;
+const paddleShrink = p => PADDLE.h * (1 - paddleSize(p)) / 2;          // taken off each end
+// How far the paddle reaches beyond its normal ends (negative when it has shrunk).
+const paddleExt = p => armExt(p) - paddleShrink(p);
+// Total length as a fraction of a normal paddle, for the size meter.
+const paddleLength = p => (PADDLE.h + 2 * paddleExt(p)) / PADDLE.h;
+function stimPopup(p, str, color) { popup(str, sideX(p), 240, color, 18); }
+
+function stimProblem(p, s) {
+  if (p.od > 0) return 'Overdosed!';
+  if (p.rehab > 0) return 'In rehab';
+  if (!stimVisible(p, s)) return 'Not available';
+  if (s.inject && p.inSystem && p.inSystem !== s.id) return "Can't mix stimulants!";
+  if (p.chem < s.cost) return 'Not enough Chem';
+  const ok = s.canUse ? s.canUse(p) : true;
+  return ok === true ? null : (ok || 'Not now');
+}
+function useStim(p, s) {
+  const problem = stimProblem(p, s);
+  if (problem) { p.stimMsg = problem; p.stimMsgTimer = 1.4; tone(140, 0.12, 'square', 0.04); return false; }
+  p.chem -= s.cost;
+  p.stimFlash = 0.4;
+  if (s.inject) { p.dose += s.dose; p.inSystem = s.id; }
+  s.use(p);
+  if (p.dose > CHEM.doseMax) overdose(p);
+  return true;
+}
+function overdose(p) {
+  p.od = CHEM.odTime; p.dose = 0; p.inSystem = null; p.roidMoves = 0;
+  popup('OVERDOSE!', sideX(p), 200, '#e879f9', 26);
+  burst(p.x + PADDLE.w / 2, p.y + PADDLE.h / 2, '#e879f9', 30, 260);
+  [300, 220, 160, 110].forEach((f, i) => tone(f, 0.2, 'sawtooth', 0.04, i * 0.12));
+}
+function cycleStim(p, step = 1, quiet = false) {
+  const n = STIMULANTS.length;
+  for (let k = 0; k < n; k++) {                       // skip stimulants you can't see yet
+    p.stimSel = (p.stimSel + step + n) % n;
+    if (stimVisible(p, STIMULANTS[p.stimSel])) break;
+  }
+  if (!quiet) tone(480, 0.03, 'triangle', 0.03);
+}
+function updateStims(p, dt) {
+  p.chem = Math.min(CHEM.max, p.chem + CHEM.regen * dt);
+  p.dose = Math.max(0, p.dose - CHEM.doseDecay * dt);
+  if (p.dose === 0) p.inSystem = null;
+  p.od = Math.max(0, p.od - dt);
+  if (p.rehab > 0 && (p.rehab = Math.max(0, p.rehab - dt)) === 0) stimPopup(p, 'CLEAN!', '#4ade80');
+  p.stimMsgTimer = Math.max(0, p.stimMsgTimer - dt);
+  p.stimFlash = Math.max(0, p.stimFlash - dt);
+  const r = p.research;
+  if (r.active > 0 && (r.active -= dt) <= 0) {
+    r.active = 0; r.done++;
+    if (r.done >= r.needed) {
+      r.unlocked = true;
+      stimPopup(p, 'CURE DISCOVERED!', '#60a5fa');
+      [523, 659, 784].forEach((f, i) => tone(f, 0.15, 'sine', 0.05, i * 0.1));
+    } else {
+      stimPopup(p, 'NO BREAKTHROUGH YET', '#94a3b8');
+      tone(300, 0.15, 'sine', 0.04);
+    }
+  }
+}
+// A return: earns Chem and uses up one of the steroid buff's moves.
+function stimsOnHit(p) {
+  p.chem = Math.min(CHEM.max, p.chem + CHEM.hitGain);
+  if (!spellsOn) p.flow = Math.min(MANA.flowMax, p.flow + 1);   // Flow sets crack prices even with magic off
+  if (p.roidMoves > 0 && --p.roidMoves === 0) stimPopup(p, 'DEFLATED', '#fca5a5');
+}
+let aiStimClock = 0;
+function aiStims(dt) {
+  if ((aiStimClock -= dt) > 0) return;
+  aiStimClock = 0.5;
+  const p = right;
+  if (Math.random() > diff().aiCast) return;
+  if (!cureProblem(p)) { buyCure(p); return; }
+  const options = STIMULANTS.filter(s => !stimProblem(p, s) && (!s.aiWants || s.aiWants(p)) &&
+                                         (!s.inject || !diff().aiCareful || p.dose + s.dose <= CHEM.doseMax));
+  if (!options.length) return;
+  const s = options[Math.floor(Math.random() * options.length)];
+  p.stimSel = STIMULANTS.indexOf(s);
+  useStim(p, s);
+}
+
+// ---------- Input ----------
+const keys = new Set();
+addEventListener('keydown', e => {
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', '/', "'", ';'].includes(e.key)) e.preventDefault();
+  keys.add(e.key.toLowerCase());
+  if (!e.repeat) onKey(e.key);
+});
+addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+addEventListener('blur', () => keys.clear());
+
+function choose1P() { vsAI = true; menuIndex = 0; mode = 'difficulty'; tick(); }
+function choose2P() { vsAI = false; menuIndex = 1; startMatch(); }
+function toggleDouble() { doubleTrouble = !doubleTrouble; saveSettings(); tone(doubleTrouble ? 700 : 400, 0.07); }
+function toggleSpells() { spellsOn = !spellsOn; saveSettings(); tone(spellsOn ? 700 : 400, 0.07); }
+function toggleStims() { stimsOn = !stimsOn; saveSettings(); tone(stimsOn ? 700 : 400, 0.07); }
+function cyclePitch(step) { pitchIndex = (pitchIndex + step + PITCHES.length) % PITCHES.length; saveSettings(); tick(); }
+function openBook() { mode = 'book'; bookPage = 0; tick(); }
+
+function onKey(key) {
+  ensureAudio();
+  const k = key.length === 1 ? key.toLowerCase() : key;
+  const isUp = k === 'ArrowUp' || k === 'w', isDown = k === 'ArrowDown' || k === 's';
+  const isLeft = k === 'ArrowLeft' || k === 'a', isRight = k === 'ArrowRight' || k === 'd';
+  if (k === 'm') { muted = !muted; return; }
+
+  if (mode === 'menu') {
+    const n = 7;
+    if (isUp)   { menuIndex = (menuIndex + n - 1) % n; tick(); }
+    else if (isDown) { menuIndex = (menuIndex + 1) % n; tick(); }
+    else if ((isLeft || isRight) && menuIndex === 2) toggleDouble();
+    else if ((isLeft || isRight) && menuIndex === 3) cyclePitch(isLeft ? -1 : 1);
+    else if ((isLeft || isRight) && menuIndex === 4) toggleSpells();
+    else if ((isLeft || isRight) && menuIndex === 5) toggleStims();
+    else if (k === '1') choose1P();
+    else if (k === '2') choose2P();
+    else if (k === 'Enter' || k === ' ') buttons()[menuIndex].click();
+  } else if (mode === 'difficulty') {
+    const n = DIFFICULTIES.length;
+    if (isUp)   { diffIndex = (diffIndex + n - 1) % n; tick(); }
+    else if (isDown) { diffIndex = (diffIndex + 1) % n; tick(); }
+    else if (k >= '1' && k <= String(n)) { diffIndex = Number(k) - 1; startMatch(); }
+    else if (k === 'Enter' || k === ' ') startMatch();
+    else if (k === 'Escape' || k === 'Backspace') mode = 'menu';
+  } else if (mode === 'book') {
+    if (isLeft || isRight) { bookPage = (bookPage + (isLeft ? BOOK_PAGES - 1 : 1)) % BOOK_PAGES; tick(); }
+    else if (k === 'Escape' || k === 'Backspace' || k === 'Enter' || k === ' ') mode = 'menu';
+  } else if (mode === 'minigame') {
+    if (k === 'p' || k === 'Escape') { prevMode = mode; mode = 'paused'; selIndex = 0; return; }
+    if (minigame.onKey) minigame.onKey(k);
+  } else if (mode === 'blackjack') {
+    bjKey(k);
+  } else if (mode === 'over' || mode === 'paused') {
+    if (isUp || isDown) { const n = buttons().length; selIndex = (selIndex + (isUp ? n - 1 : 1)) % n; tick(); }
+    else if (k === 'Enter') buttons()[selIndex].click();
+    else if (mode === 'over' && k === ' ') startMatch();
+    else if (mode === 'paused' && (k === 'p' || k === 'Escape' || k === ' ')) mode = prevMode;
+    else if (k === 'q' || (mode === 'over' && k === 'Escape')) mode = 'menu';
+  } else if (mode === 'play') {
+    if (k === 'p' || k === 'Escape') { prevMode = mode; mode = 'paused'; selIndex = 0; return; }
+    // Paid actions: left uses C (cure) and X (sacrifice); right uses ; and '.
+    if (k === 'x') { trySacrifice(left); return; }
+    if (!vsAI && k === "'") { trySacrifice(right); return; }
+    if (k === 'v') { tryCourt(left); return; }
+    if (!vsAI && k === 'l') { tryCourt(right); return; }
+    if (stimsOn && k === 'c') { buyCure(left); return; }
+    if (stimsOn && !vsAI && k === ';') { buyCure(right); return; }
+    if (stimsOn) {
+      // Stimulants: left uses Q (choose) and R (use); right uses . (choose) and / (use).
+      if (k === 'q') { cycleStim(left); return; }
+      if (k === 'r') { useStim(left, selectedStim(left)); return; }
+      if (!vsAI && k === '.') { cycleStim(right); return; }
+      if (!vsAI && k === '/') { useStim(right, selectedStim(right)); return; }
+    }
+    if (!spellsOn) return;
+    if (vsAI) {
+      // One player: either set of keys works.
+      if (isLeft) cycleSpell(left, -1);
+      else if (isRight) cycleSpell(left, 1);
+      else if (k === 'e' || k === ' ' || k === 'Enter') tryCast(left, SPELLS[left.sel]);
+    } else {
+      // Two players: left uses A/D + E (or Space), right uses ←/→ + Enter.
+      if (k === 'a') cycleSpell(left, -1);
+      else if (k === 'd') cycleSpell(left, 1);
+      else if (k === 'e' || k === ' ') tryCast(left, SPELLS[left.sel]);
+      else if (k === 'ArrowLeft') cycleSpell(right, -1);
+      else if (k === 'ArrowRight') cycleSpell(right, 1);
+      else if (k === 'Enter') tryCast(right, SPELLS[right.sel]);
+    }
+  }
+}
+
+// ---------- Menu buttons (shared by mouse, keyboard and drawing) ----------
+// Each button: centre y (or an explicit box), what hovering does, what clicking does.
+const ROW_Y = 380;
+const backButton = { id: 'back', box: { x: 24, y: 24, w: 110, h: 40 }, hover: () => {}, click: () => { mode = 'menu'; tick(); } };
+function buttons() {
+  switch (mode) {
+    case 'menu': return [
+      { id: 'cpu',    cy: 240, hover: () => { menuIndex = 0; }, click: choose1P },
+      { id: '2p',     cy: 305, hover: () => { menuIndex = 1; }, click: choose2P },
+      { id: 'dt',     box: { x: W / 2 - 236, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 2; }, click: toggleDouble },
+      { id: 'pitch',  box: { x: W / 2 - 116, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 3; }, click: () => cyclePitch(1) },
+      { id: 'spells', box: { x: W / 2 + 4,   y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 4; }, click: toggleSpells },
+      { id: 'stims',  box: { x: W / 2 + 124, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 5; }, click: toggleStims },
+      { id: 'book',   cy: 455, hover: () => { menuIndex = 6; }, click: openBook },
+    ];
+    case 'play': return actionButtons();
+    case 'difficulty': return [
+      ...DIFFICULTIES.map((d, i) => ({ id: 'd' + i, cy: 210 + i * 72, hover: () => { diffIndex = i; }, click: () => { diffIndex = i; startMatch(); } })),
+      backButton,
+    ];
+    case 'book': return [
+      backButton,
+      { id: 'page', box: { x: W - 24 - 180, y: 24, w: 180, h: 40 }, hover: () => {}, click: () => { bookPage = (bookPage + 1) % BOOK_PAGES; tick(); } },
+    ];
+    case 'paused': return [
+      { id: 'resume', cy: H / 2 - 20, hover: () => { selIndex = 0; }, click: () => { mode = prevMode; } },
+      { id: 'bj',     cy: H / 2 + 52, hover: () => { selIndex = 1; }, click: openBlackjack },
+      { id: 'quit',   cy: H / 2 + 124, hover: () => { selIndex = 2; }, click: () => { mode = 'menu'; } },
+    ];
+    case 'blackjack': return blackjackButtons();
+    case 'over': return [
+      { id: 'again', cy: H / 2 + 70,  hover: () => { selIndex = 0; }, click: startMatch },
+      { id: 'menu',  cy: H / 2 + 142, hover: () => { selIndex = 1; }, click: () => { mode = 'menu'; } },
+    ];
+  }
+  return [];
+}
+function buttonBox(b) {
+  return b.box || { x: W / 2 - 180, y: b.cy - 28, w: 360, h: 56 };
+}
+function buttonAt(x, y) {
+  return buttons().find(b => {
+    const r = buttonBox(b);
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+  });
+}
+function canvasPoint(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+canvas.addEventListener('mousemove', e => {
+  const p = canvasPoint(e), b = buttonAt(p.x, p.y);
+  const id = b ? b.id : null;
+  if (id !== mouseOver) {
+    mouseOver = id;
+    if (b) { b.hover(); tone(520, 0.03, 'square', 0.03); }
+  }
+  canvas.style.cursor = b ? 'pointer' : 'default';
+});
+canvas.addEventListener('mouseleave', () => { mouseOver = null; canvas.style.cursor = 'default'; });
+canvas.addEventListener('click', e => {
+  ensureAudio();
+  const p = canvasPoint(e), b = buttonAt(p.x, p.y);
+  if (b) { b.click(); mouseOver = null; canvas.style.cursor = 'default'; }
+});
+
+// ---------- Game flow ----------
+function makeBall(homeY, colorKey) {
+  return { x: W / 2, y: homeY, vx: 0, vy: 0, r: BALL.r, speed: BALL.startSpeed, homeY, colorKey, state: 'out', serveTimer: 0, dir: 1, trail: [], touched: false };
+}
+
+function startMatch() {
+  left.score = right.score = 0;
+  left.y = right.y = H / 2 - PADDLE.h / 2;
+  winner = null; minigame = null; lastPoint = null;
+  particles.length = 0; popups.length = 0;
+  resetCaster(left); resetCaster(right);
+  resetStims(left); resetStims(right);
+  SPELLS.forEach(s => s.reset && s.reset());
+  aiCastClock = 1; aiStimClock = 2;
+  saveSettings();
+  tone(660, 0.08); tone(880, 0.1, 'square', 0.05, 0.08);
+  if (doubleTrouble) {
+    // One ball heads to each side at kick-off.
+    balls = [makeBall(H / 2 - 90, 'ball'), makeBall(H / 2 + 90, 'ball2')];
+    serveBall(balls[0], -1, true);
+    serveBall(balls[1], 1, true);
+  } else {
+    balls = [makeBall(H / 2, 'ball')];
+    serveBall(balls[0], Math.random() < 0.5 ? -1 : 1);
+  }
+  mode = 'play';
+}
+
+// Put a ball back in the middle; it launches after a short blink.
+function serveBall(b, dir, force = false) {
+  if (!force && vsAI && diff().alwaysServeToPlayer) dir = -1;
+  b.x = W / 2; b.y = b.homeY; b.vx = b.vy = 0;
+  b.speed = vsAI ? diff().ballSpeed : BALL.startSpeed;
+  b.trail.length = 0;
+  b.touched = false;                     // not hit by anyone yet (Invisi-Ball can't hide it)
+  b.onFire = null;                       // a burning half (three Fireballs) sets it alight
+  b.spikedBy = null;                     // laced with a hallucinogen (Spike) by this player
+  b.spikeReflected = false;              // ...and bounced back at them by an Ice Wall
+  b.dir = dir; b.serveTimer = 1.0;
+  b.state = 'serve';
+}
+
+function newAiError() {
+  aiError = (Math.random() - 0.5) * PADDLE.h * diff().aiError;
+}
+
+function launch(b) {
+  const angle = (Math.random() * 2 - 1) * 0.35;
+  b.vx = Math.cos(angle) * b.speed * b.dir;
+  b.vy = Math.sin(angle) * b.speed;
+  b.state = 'live';
+  newAiError();
+}
+
+function endMatch(p) {
+  winner = p; mode = 'over'; selIndex = 0;
+  [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.18, 'square', 0.05, i * 0.12));
+}
+
+function startFlip(msg, ballToServe) {
+  flipMsg = msg;
+  flipTimer = FLIP_TIME;
+  flipBall = ballToServe;
+  flipReturn = mode === 'minigame' ? 'minigame' : 'play';   // a flip can interrupt a mini-game
+  mode = 'flip';
+  [600, 450, 300, 200].forEach((f, i) => tone(f, 0.15, 'sawtooth', 0.04, i * 0.1));
+}
+
+function scorePoint(p, nextServeDir, b) {
+  shake = 0.3; flash = 1;
+  burst(Math.max(0, Math.min(W, b.x)), b.y, p.color, 40, 420);
+  b.state = 'out';
+  b.trail.length = 0;
+  opp(p).flow = 0;                       // conceding breaks your Flow
+  stimsOnPoint();                        // crack highs wear off after a point
+
+  if (vsAI && diff().flip && p === left) {
+    // Impossible mode: the player scored, so the pitch flips and the CPU takes the point.
+    right.score++;
+    gainMana(right, MANA.pointGain);
+    prizeMoney(right);
+    startFlip('The pitch flipped! Point to CPU.', b);
+    return;
+  }
+
+  p.score++;
+  gainMana(p, MANA.pointGain);
+  prizeMoney(p);
+  if (p.score >= winScore()) endMatch(p);
+  else { tone(220, 0.25, 'sawtooth', 0.04); serveBall(b, nextServeDir); }
+}
+
+// Prize money for scoring.
+function prizeMoney(p) {
+  lastPoint = { scorer: p, open: true };        // the other player can take this point to court
+  p.cash += PRIZE_MONEY;
+  popup(`+$${PRIZE_MONEY}`, p === left ? 32 : W - 32, 62, '#4ade80', 14);
+}
+
+// Someone loses a point (a bomb, a barrage, or the Frostbite penalty).
+function losePoint(victim, cause) {
+  if (vsAI && diff().flip && victim === right) {
+    // Impossible mode protects the CPU: the penalty lands on the player instead.
+    left.score = Math.max(0, left.score - 1);
+    popup('−1', left.x + 40, left.y + PADDLE.h / 2, '#f87171', 30);
+    startFlip(cause === 'frostbite' ? 'The pitch flipped! The penalty is yours.'
+                                    : 'The pitch flipped! The bomb went off on your side.', null);
+    return;
+  }
+  victim.score = Math.max(0, victim.score - 1);
+  popup('−1', victim === left ? victim.x + 40 : victim.x - 30, victim.y + PADDLE.h / 2, '#f87171', 30);
+}
+
+// ---------- Physics ----------
+function movePaddle(p, dir, speed, dt) {
+  const ext = paddleExt(p);
+  if (p.frozen > 0 || p.od > 0 || p.rehab > 0) dir = 0;   // shot by the Gun, overdosed, or in rehab
+  if (p.cancer && stimsOn) speed *= CHEM.cancerSpeed;
+  speed *= crackMult(p);
+  p.y = Math.max(ext, Math.min(H - PADDLE.h - ext, p.y + dir * speed * dt));
+}
+
+// Moves a ball or bomb one small step. Returns true if it bounced off the top or bottom.
+function moveBody(b, h) {
+  const prevX = b.x;
+  b.x += b.vx * h; b.y += b.vy * h;
+  let edge = false;
+  if (b.y < b.r) { b.y = b.r; b.vy = Math.abs(b.vy); edge = true; }
+  else if (b.y > H - b.r) { b.y = H - b.r; b.vy = -Math.abs(b.vy); edge = true; }
+  if (spellsOn) for (const s of SPELLS) if (s.collide) s.collide(b, prevX);
+  return edge;
+}
+
+function overlapsPaddle(b, p) {
+  const ext = paddleExt(p);                // steroid arms make the paddle longer
+  return b.x - b.r < p.x + PADDLE.w && b.x + b.r > p.x &&
+         b.y + b.r > p.y - ext && b.y - b.r < p.y + PADDLE.h + ext;
+}
+// Where along the paddle something hit: -1 top end ... 0 middle ... 1 bottom end.
+function paddleRel(p, y) {
+  return Math.max(-1, Math.min(1, (y - (p.y + PADDLE.h / 2)) / (PADDLE.h / 2 + paddleExt(p))));
+}
+
+function predictY(b, targetX) {
+  const t = (targetX - b.x) / b.vx;
+  const y = b.y + b.vy * t - b.r;
+  const range = H - 2 * b.r;
+  let m = ((y % (2 * range)) + 2 * range) % (2 * range);
+  if (m > range) m = 2 * range - m;
+  return m + b.r;
+}
+
+// How badly the CPU guesses where an invisible ball went (fraction of paddle height, either way),
+// and how much a revealing top/bottom bounce narrows that guess down.
+const AI_BLIND_GUESS = 1.6;
+const AI_BOUNCE_REVEAL = 0.45;
+const AI_BLIND_SPEED = 0.75;   // the CPU moves hesitantly while chasing a ball it can't see
+let aiBlind = false;
+
+// Shifts the CPU's target away from any bomb that will reach its paddle within `lookahead` seconds.
+function dodgeTarget(target, lookahead) {
+  for (const bomb of [...spellById('bomb').bombs, ...spellById('fire').balls]) {
+    if (bomb.vx <= 0) continue;
+    const t = (right.x - bomb.x) / bomb.vx;
+    if (t > lookahead) continue;
+    const by = predictY(bomb, right.x), gap = PADDLE.h / 2 + bomb.r + 20;
+    if (Math.abs(target - by) < gap) {
+      target = target >= by ? by + gap : by - gap;
+      if (target > H - PADDLE.h / 2) target = by - gap;
+      if (target < PADDLE.h / 2) target = by + gap;
+    }
+  }
+  return target;
+}
+
+// The CPU chases whichever incoming ball will reach it first, and dodges bombs.
+// Like a person, it can't see a ball the player has turned invisible: it makes a rough
+// guess when the ball disappears, and only sharpens it when a bounce gives the ball away.
+function aiDir() {
+  let target = H / 2, soonest = Infinity;
+  aiBlind = false;
+  for (const real of balls) {
+    const b = stimsOn ? aiSees(real) : real;    // a tripping CPU may be chasing the decoy
+    const blind = b.state === 'live' && b.x > W / 2 && isHidden(b);
+    if (!blind) b.aiLost = false;
+    if (b.state !== 'live' || b.vx <= 0 || b.x < W * diff().reactAt) continue;
+    if (blind && !b.aiLost) { b.aiLost = true; b.aiGuess = (Math.random() * 2 - 1) * PADDLE.h * AI_BLIND_GUESS; }
+    const t = (right.x - b.x) / b.vx;
+    if (t < soonest) {
+      soonest = t;
+      target = predictY(b, right.x) + (blind ? b.aiGuess : aiError);
+      if (b.onFire === right && !blind && diff().aiDodge) {
+        // A burning ball has to be taken on the edge: line up so it meets the end of the paddle.
+        if (b.aiEdge === undefined || b.aiEdgeFor !== b.vx) { b.aiEdgeFor = b.vx; b.aiEdge = (Math.random() < 0.5 ? -1 : 1) * PADDLE.h * (0.36 + Math.random() * 0.08); }
+        target = predictY(b, right.x) - b.aiEdge + aiError * (diff().aiCareful ? 0.15 : 0.4);
+      }
+      aiBlind = blind;
+    }
+  }
+  if (spellsOn && diff().aiDodge) target = dodgeTarget(target, 1.2);
+  const c = right.y + PADDLE.h / 2;
+  if (target < c - 12) return -1;
+  if (target > c + 12) return 1;
+  return 0;
+}
+
+function hitPaddle(b, p, side) {
+  const movingToward = side === 1 ? b.vx < 0 : b.vx > 0;
+  if (!movingToward || !overlapsPaddle(b, p)) return;
+  const rel = paddleRel(p, b.y);
+  const angle = rel * Math.PI * 0.3;
+  b.speed = Math.min(BALL.maxSpeed, b.speed * BALL.speedUp);
+  b.vx = Math.cos(angle) * b.speed * side;
+  b.vy = Math.sin(angle) * b.speed;
+  b.x = side === 1 ? p.x + PADDLE.w + b.r : p.x - b.r;
+  b.touched = true;
+  burst(b.x, b.y, p.color, 14, 260);
+  tone(side === 1 ? 440 : 520, 0.06);
+  if (side === 1) newAiError();
+  if (stimsOn) {
+    stimsOnHit(p);
+    // Took a hit of the spiked ball: the opponent normally, or the spiker if an Ice Wall bounced it back at them.
+    if (b.spikedBy && (b.spikedBy !== p || b.spikeReflected)) { startTrip(p, b); b.spikedBy = null; b.spikeReflected = false; }
+  }
+
+  if (spellsOn) {
+    if (b.onFire) spellById('fire').paddleHit(b, p, Math.abs(rel) > MANA.edgeZone);
+    // Mana for a return: base x Flow multiplier, plus a bonus for edge hits.
+    p.flow = Math.min(MANA.flowMax, p.flow + 1);
+    let gain = MANA.hitGain * (1 + MANA.flowBonus * p.flow);
+    if (Math.abs(rel) > MANA.edgeZone) {
+      gain += MANA.edgeBonus;
+      popup('EDGE +' + MANA.edgeBonus, b.x + side * 30, b.y - 20, COLORS.mana, 13);
+    }
+    gainMana(p, gain);
+  }
+}
+
+function updateBall(b, dt) {
+  if (b.state === 'serve') {
+    b.serveTimer -= dt;
+    if (b.serveTimer <= 0) launch(b);
+    return;
+  }
+  if (b.state !== 'live') return;
+  const steps = Math.max(1, Math.ceil(b.speed * dt / 5));
+  const h = dt / steps;
+  for (let i = 0; i < steps; i++) {
+    if (moveBody(b, h)) {
+      tone(300, 0.04);
+      // An invisible ball gives itself away when it bounces off the top or bottom.
+      if (isHidden(b)) {
+        burst(b.x, b.y < H / 2 ? 0 : H, pitch()[b.colorKey], 14, 220);
+        if (b.aiLost) b.aiGuess *= AI_BOUNCE_REVEAL;   // the CPU sees the puff too
+      }
+    }
+    hitPaddle(b, left, 1);
+    hitPaddle(b, right, -1);
+    if (b.x < -b.r * 3) { scorePoint(right, -1, b); return; }
+    if (b.x > W + b.r * 3) { scorePoint(left, 1, b); return; }
+  }
+  b.trail.push({ x: b.x, y: b.y });
+  if (b.trail.length > 16) b.trail.shift();
+}
+
+function update(dt) {
+  clock += dt;
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const q = particles[i];
+    q.x += q.vx * dt; q.y += q.vy * dt;
+    q.vx *= Math.pow(0.05, dt); q.vy *= Math.pow(0.05, dt);
+    q.life -= dt;
+    if (q.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = popups.length - 1; i >= 0; i--) {
+    popups[i].y -= 30 * dt; popups[i].life -= dt;
+    if (popups[i].life <= 0) popups.splice(i, 1);
+  }
+  shake = Math.max(0, shake - dt);
+  flash = Math.max(0, flash - dt * 3);
+
+  if (mode === 'flip') {
+    flipTimer -= dt;
+    if (flipTimer <= 0) {
+      flipTimer = 0;
+      if (right.score >= winScore()) endMatch(right);
+      else { mode = flipReturn; if (flipBall) serveBall(flipBall, -1); }
+    }
+    return;
+  }
+  if (mode === 'blackjack') { updateBlackjack(dt); return; }
+  if (mode === 'minigame') { minigame.update(dt); return; }
+  if (mode !== 'play') return;
+
+  const down = k => keys.has(k);
+  if (vsAI) {
+    const ld = ((down('w') || down('arrowup')) ? -1 : 0) + ((down('s') || down('arrowdown')) ? 1 : 0);
+    movePaddle(left, ld, PADDLE.speed, dt);
+    const dir = aiDir();
+    movePaddle(right, dir, PADDLE.speed * diff().aiSpeed * (aiBlind ? AI_BLIND_SPEED : 1), dt);
+  } else {
+    movePaddle(left, (down('w') ? -1 : 0) + (down('s') ? 1 : 0), PADDLE.speed, dt);
+    movePaddle(right, (down('arrowup') ? -1 : 0) + (down('arrowdown') ? 1 : 0), PADDLE.speed, dt);
+  }
+
+  if (vsAI) {
+    // The CPU sacrifices a point to hold you off when you're one point from winning.
+    aiSacClock -= dt;
+    if (aiSacClock <= 0) {
+      aiSacClock = 1;
+      if (left.score === winScore() - 1 && !sacrificeProblem(right) && Math.random() < diff().aiCast) { trySacrifice(right); return; }
+      // ...and sometimes takes your last point to court, if it can afford a lawyer and a few bribes.
+      if (!courtProblem(right) && right.cash >= COURT.fee + 2 * COURT.bribe && Math.random() < diff().aiCast * 0.35) { tryCourt(right); return; }
+    }
+  }
+  if (stimsOn) {
+    updateStims(left, dt);
+    updateStims(right, dt);
+    updateTrip(left, dt);
+    updateTrip(right, dt);
+    if (vsAI) aiStims(dt);
+  }
+  if (spellsOn) {
+    updateCaster(left, dt);
+    updateCaster(right, dt);
+    for (const s of SPELLS) {
+      if (s.update) s.update(dt);
+      if (mode !== 'play') return;   // a bomb started a pitch flip
+    }
+    if (vsAI) aiCast(dt);
+    if (mode !== 'play') return;     // the CPU's cast started a mini-game
+  }
+
+  for (const b of balls) {
+    updateBall(b, dt);
+    if (mode !== 'play') return;   // a point ended the match or started a flip
+  }
+}
+
+// =====================================================================
+// MINI-GAMES
+// A mini-game pauses the match. Each is an object with:
+//   update(dt)   runs every frame while it's on
+//   draw()       draws it over the pitch
+//   onKey(k)     optional: key presses
+// It calls endMinigame() when it's finished.
+// =====================================================================
+function startMinigame(mg) { minigame = mg; mode = 'minigame'; }
+function endMinigame() { minigame = null; mode = 'play'; }
+const playerName = p => vsAI ? (p === left ? 'You' : 'CPU') : (p === left ? 'Left player' : 'Right player');
+
+function miniTitle(title, sub, color, y = 64) {
+  ctx.shadowColor = color; ctx.shadowBlur = 24;
+  text(title, W / 2, y, 46, color, 900);
+  ctx.shadowBlur = 0;
+  if (sub) text(sub, W / 2, y + 42, 16, COLORS.text, 600);
+}
+
+// ---------------- FROSTBITE ----------------
+// Both players race to light a fire with a bow drill. The first fire thaws the game, the loser
+// of the race burns out, and whoever cast the second Ice Wall loses a point.
+const FROSTBITE = {
+  strokeHeat: 4,            // heat per bow stroke (strokes must alternate direction)
+  decay: 10,                // heat lost per second
+  maxTime: 20,              // after this, whoever is hottest wins the race
+  cpuStrokes: [4.5, 5.5, 7, 8.5],   // CPU strokes per second, by difficulty
+  y: 330,                   // height of the fire on screen
+};
+function startFrostbite(offender) {
+  const mk = p => ({ p, heat: 0, lit: false, lastDir: 0, bowX: 0, spin: 0 });
+  const st = { left: mk(left), right: mk(right) };
+  let t = 0, thawTimer = 0, cpuAcc = 0, raceWinner = null;
+  [1500, 1100, 700].forEach((f, i) => tone(f, 0.25, 'triangle', 0.04, i * 0.08));
+
+  function stroke(s, dir) {
+    if (raceWinner || dir === s.lastDir) return;      // race over, or not alternating
+    s.lastDir = dir; s.spin++;
+    s.heat = Math.min(100, s.heat + FROSTBITE.strokeHeat);
+    tone(140 + s.heat * 3, 0.03, 'triangle', 0.025);
+    if (s.heat >= 100) light(s);                       // lit the moment the stroke gets it to 100%
+  }
+  function light(s) {
+    s.lit = true; s.heat = 100;
+    raceWinner = s;
+    burst(sideX(s.p), FROSTBITE.y + 30, '#fb923c', 30, 260);
+    burst(sideX(s.p), FROSTBITE.y + 30, '#fde047', 20, 180);
+    tone(300, 0.3, 'sawtooth', 0.04); tone(600, 0.3, 'triangle', 0.04, 0.05);
+  }
+  function finish() {
+    endMinigame();
+    const ice = spellById('ice');
+    if (ice.wall) { for (let y = 0; y < H; y += 14) burst(W / 2, y, '#e2e8f0', 3, 200); ice.wall = null; }
+    popup('WON THE RACE', sideX(raceWinner.p), 185, '#fbbf24', 18);
+    burnOut(opp(raceWinner.p));                      // the loser of the race burns out
+    losePoint(offender, 'frostbite');
+  }
+
+  startMinigame({
+    name: 'frostbite',
+    raceOver: () => !!raceWinner,
+    onKey(k) {
+      if (vsAI) {
+        if (k === 'a' || k === 'ArrowLeft') stroke(st.left, -1);
+        else if (k === 'd' || k === 'ArrowRight') stroke(st.left, 1);
+      } else {
+        if (k === 'a') stroke(st.left, -1);
+        else if (k === 'd') stroke(st.left, 1);
+        else if (k === 'ArrowLeft') stroke(st.right, -1);
+        else if (k === 'ArrowRight') stroke(st.right, 1);
+      }
+    },
+    update(dt) {
+      t += dt;
+      if (vsAI && !raceWinner) {
+        cpuAcc += FROSTBITE.cpuStrokes[diffIndex] * dt;
+        while (cpuAcc >= 1) { cpuAcc -= 1; stroke(st.right, st.right.lastDir === 1 ? -1 : 1); }
+      }
+      for (const s of [st.left, st.right]) {
+        s.bowX += (s.lastDir * 45 - s.bowX) * Math.min(1, dt * 18);
+        const x = sideX(s.p), y = FROSTBITE.y + 30;
+        if (!s.lit) {
+          if (!raceWinner) {
+            s.heat = Math.max(0, s.heat - FROSTBITE.decay * dt);
+            if (s.heat >= 100) light(s);
+          }
+          if (!raceWinner && Math.random() < s.heat / 100) particles.push({ x: x + (Math.random() - 0.5) * 10, y, vx: (Math.random() - 0.5) * 30, vy: -60 - Math.random() * 50, life: 0.9, max: 0.9, color: 'rgba(203,213,225,0.6)' });
+        } else if (Math.random() < 0.6) {
+          particles.push({ x: x + (Math.random() - 0.5) * 30, y: y - 20, vx: (Math.random() - 0.5) * 40, vy: -120 - Math.random() * 80, life: 0.5, max: 0.5, color: Math.random() < 0.5 ? '#fbbf24' : '#f97316' });
+        }
+      }
+      if (!raceWinner && t >= FROSTBITE.maxTime) light(st.left.heat >= st.right.heat ? st.left : st.right);
+      if (raceWinner) { thawTimer += dt; if (thawTimer >= 1.6) finish(); }
+    },
+    draw() {
+      ctx.fillStyle = 'rgba(10,28,48,0.88)';
+      ctx.fillRect(0, 0, W, H);
+      for (const [cx, cy] of [[0, 0], [W, 0], [0, H], [W, H]]) {      // frosted corners
+        const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, 260);
+        g.addColorStop(0, 'rgba(224,242,254,0.35)'); g.addColorStop(1, 'rgba(224,242,254,0)');
+        ctx.fillStyle = g; ctx.fillRect(cx - 260, cy - 260, 520, 520);
+      }
+      miniTitle('FROSTBITE!', `${playerName(offender)} cast a second Ice Wall. Race to light your fire! The loser burns out.`, '#7dd3fc');
+      ctx.strokeStyle = 'rgba(186,230,253,0.3)'; ctx.lineWidth = 2; ctx.setLineDash([8, 10]);
+      line(W / 2, 140, W / 2, H - 30); ctx.setLineDash([]);
+      drawBowDrill(st.left); drawBowDrill(st.right);
+      if (raceWinner) {
+        ctx.shadowColor = '#fb923c'; ctx.shadowBlur = 30;
+        text(`${playerName(raceWinner.p)} ${vsAI && raceWinner.p === left ? 'win' : 'wins'}!`, W / 2, H / 2 - 20, 40, '#fdba74', 900);
+        ctx.shadowBlur = 0;
+      } else {
+        text(`Hottest fire wins in ${Math.max(0, Math.ceil(FROSTBITE.maxTime - t))}s`, W / 2, H - 16, 12, COLORS.dim, 600);
+      }
+    },
+  });
+}
+
+function drawBowDrill(s) {
+  const cx = sideX(s.p), cy = FROSTBITE.y;
+  text(playerName(s.p), cx, 160, 24, s.p.color, 800);
+  const hint = vsAI ? (s.p === left ? 'Alternate A / D  (or ← / →) fast!' : 'CPU')
+                    : (s.p === left ? 'Alternate A / D fast!' : 'Alternate ← / → fast!');
+  text(hint, cx, 188, 13, COLORS.text, 600);
+
+  // Log
+  ctx.fillStyle = '#6b3f1d'; roundRect(cx - 110, cy + 46, 220, 40, 18); ctx.fill();
+  ctx.strokeStyle = '#4a2a12'; ctx.lineWidth = 2;
+  for (const yy of [cy + 58, cy + 72]) line(cx - 95, yy, cx + 80, yy);
+  ctx.fillStyle = '#c2884a'; ctx.beginPath(); ctx.ellipse(cx + 100, cy + 66, 11, 19, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#8a5a2b'; ctx.beginPath(); ctx.ellipse(cx + 100, cy + 66, 5, 10, 0, 0, Math.PI * 2); ctx.stroke();
+  // Fireboard with its notch
+  ctx.fillStyle = '#c08a4e'; roundRect(cx - 70, cy + 30, 140, 18, 4); ctx.fill();
+  ctx.fillStyle = '#3f2a14'; circle(cx, cy + 34, 6); ctx.fill();
+  // Ember glow
+  if (s.heat > 0) {
+    const r = 10 + s.heat * 0.5, g = ctx.createRadialGradient(cx, cy + 34, 0, cx, cy + 34, r);
+    g.addColorStop(0, `rgba(251,146,60,${s.heat / 100 * 0.95})`); g.addColorStop(1, 'rgba(251,146,60,0)');
+    ctx.fillStyle = g; ctx.fillRect(cx - r, cy + 34 - r, r * 2, r * 2);
+  }
+  // Spindle (stripes scroll to show it spinning)
+  ctx.fillStyle = '#e4c08a'; ctx.fillRect(cx - 5, cy - 70, 10, 104);
+  ctx.fillStyle = 'rgba(120,72,30,0.6)';
+  for (let k = 0; k < 6; k++) {
+    const yy = cy - 66 + ((k * 18 + s.spin * 6) % 100);
+    if (yy < cy + 30) ctx.fillRect(cx - 5, yy, 10, 3);
+  }
+  ctx.fillStyle = '#57534e'; roundRect(cx - 16, cy - 82, 32, 14, 5); ctx.fill();   // hand block
+  // Bow and string
+  const bx = cx + s.bowX;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#92400e'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(bx - 75, cy - 6); ctx.quadraticCurveTo(bx, cy - 50, bx + 75, cy - 6); ctx.stroke();
+  ctx.strokeStyle = '#f5f5f4'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(bx - 75, cy - 6); ctx.lineTo(cx - 5, cy - 14); ctx.lineTo(cx + 5, cy - 8); ctx.lineTo(bx + 75, cy - 6); ctx.stroke();
+  ctx.lineCap = 'butt';
+  if (s.lit) drawFlames(cx, cy + 34);
+  // Heat bar
+  const bw = 180, by = cy + 104;
+  ctx.fillStyle = 'rgba(148,163,184,0.2)'; roundRect(cx - bw / 2, by, bw, 12, 6); ctx.fill();
+  const g = ctx.createLinearGradient(cx - bw / 2, 0, cx + bw / 2, 0);
+  g.addColorStop(0, '#facc15'); g.addColorStop(1, '#ef4444');
+  ctx.fillStyle = g; roundRect(cx - bw / 2, by, bw * s.heat / 100, 12, 6); ctx.fill();
+  const lost = !s.lit && minigame && minigame.raceOver && minigame.raceOver();
+  text(s.lit ? 'LIT!' : lost ? 'TOO SLOW: BURNT OUT' : `${Math.floor(s.heat)}%`, cx, by + 28, s.lit || lost ? 18 : 14,
+       s.lit ? '#fbbf24' : lost ? '#ef4444' : COLORS.text, 800);
+}
+
+function drawFlames(x, y) {
+  ctx.shadowColor = '#f97316'; ctx.shadowBlur = 30;
+  for (const [w, h, c, ph] of [[48, 96, '#ef4444', 0], [34, 74, '#f97316', 1.3], [18, 46, '#fde047', 2.1]]) {
+    const f = Math.sin(clock * 18 + ph) * 0.12 + Math.sin(clock * 31 + ph) * 0.08, hh = h * (1 + f);
+    ctx.fillStyle = c;
+    ctx.beginPath(); ctx.moveTo(x - w / 2, y);
+    ctx.quadraticCurveTo(x - w / 2, y - hh * 0.5, x + f * 20, y - hh);
+    ctx.quadraticCurveTo(x + w / 2, y - hh * 0.5, x + w / 2, y);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+}
+
+// ---------------- BOMB BARRAGE ----------------
+// Casting Bomb three times in a row backfires: a barrage of bombs flies at the caster.
+// They can lose at most one point, however many bombs hit.
+const BARRAGE = { count: 10, interval: 0.35, minSpeed: 360, maxSpeed: 480, startDelay: 0.9 };
+function startBarrage(victim) {
+  const bombSpell = spellById('bomb');
+  let spawned = 0, timer = BARRAGE.startDelay, hit = false;
+  popup('BACKFIRE!', sideX(victim), 150, '#ef4444', 26);
+  [200, 150, 100].forEach((f, i) => tone(f, 0.2, 'sawtooth', 0.05, i * 0.1));
+
+  function spawn() {
+    const dir = victim === left ? -1 : 1, a = (Math.random() * 2 - 1) * 0.45;
+    const sp = BARRAGE.minSpeed + Math.random() * (BARRAGE.maxSpeed - BARRAGE.minSpeed);
+    bombSpell.bombs.push({ x: W / 2, y: 40 + Math.random() * (H - 80), vx: Math.cos(a) * sp * dir, vy: Math.sin(a) * sp,
+                           r: bombSpell.radius, owner: opp(victim), life: 8, barrage: true });
+    tone(260, 0.06, 'square', 0.03);
+  }
+
+  startMinigame({
+    name: 'barrage', victim,
+    onBarrageHit(p) {
+      if (p !== victim || hit) return;
+      hit = true;
+      losePoint(victim, 'barrage');
+    },
+    update(dt) {
+      // Only the victim moves: dodge!
+      const down = k => keys.has(k);
+      let dir = 0, speed = PADDLE.speed;
+      if (victim === left) {
+        dir = ((down('w') || (vsAI && down('arrowup'))) ? -1 : 0) + ((down('s') || (vsAI && down('arrowdown'))) ? 1 : 0);
+      } else if (!vsAI) {
+        dir = (down('arrowup') ? -1 : 0) + (down('arrowdown') ? 1 : 0);
+      } else {
+        const c = right.y + PADDLE.h / 2, target = dodgeTarget(c, diffIndex === 0 ? 0.5 : 1.2);
+        dir = target < c - 12 ? -1 : target > c + 12 ? 1 : 0;
+        speed = PADDLE.speed * diff().aiSpeed;
+      }
+      victim.frozen = Math.max(0, victim.frozen - dt);
+      movePaddle(victim, dir, speed, dt);
+
+      timer -= dt;
+      if (spawned < BARRAGE.count && timer <= 0) { timer = BARRAGE.interval; spawned++; spawn(); }
+      bombSpell.update(dt);
+      if (mode !== 'minigame') return;                 // Impossible's flip took over
+      if (spawned >= BARRAGE.count && !bombSpell.bombs.some(b => b.barrage)) {
+        endMinigame();
+        popup(hit ? 'BARRAGE OVER' : 'DODGED THEM ALL!', sideX(victim), 150, hit ? COLORS.text : '#4ade80', 24);
+      }
+    },
+    draw() {
+      ctx.fillStyle = 'rgba(0,0,0,0.35)';             // dim the side that isn't in danger
+      ctx.fillRect(victim === left ? W / 2 : 0, 0, W / 2, H);
+      const left_ = BARRAGE.count - spawned + bombSpell.bombs.filter(b => b.barrage).length;
+      miniTitle('BOMB BARRAGE!', `${playerName(victim)} cast three bombs in a row. Dodge! (${hit ? 'Point lost' : 'At most 1 point can be lost'})`, '#ef4444', 150);
+      text(`Bombs left: ${left_}`, W / 2, 230, 14, '#fca5a5', 700);
+    },
+  });
+}
+
+// ---------------- SHOOTOUT ----------------
+// Casting Gun while the other player's gun is out starts a duel. Each player has a ring with a
+// spinning needle and a green zone: fire (E / Enter) while the needle is in the green. Firing
+// outside it jams your gun for a moment. The first clean shot freezes the other paddle and scores a point.
+const SHOOTOUT = {
+  drawWindow: 1.5,                   // seconds after a Gun cast in which the other player can call a shootout
+  ready: 1.4,                        // "READY... DRAW!" before anyone can fire
+  spin: Math.PI * 2 * 0.75,          // needle speed (radians per second)
+  zone: 0.42,                        // half-width of the green zone (radians, about 24 degrees)
+  jam: 1.0,                          // seconds a gun stays jammed after firing outside the green
+  maxTime: 12,                       // nobody hits: the duel is a draw
+  ringY: 330, ringR: 92,
+  cpuHit: [0.3, 0.5, 0.72, 0.9],     // chance the CPU fires on each pass through its green zone
+  cpuAccepts: [0.4, 0.6, 0.8, 1],    // chance the CPU calls a shootout when it gets the chance
+};
+// A point won outside of a rally (Shootout). Impossible mode still hands the CPU the point.
+function awardPoint(p, flipMsg) {
+  stimsOnPoint();
+  if (vsAI && diff().flip && p === left) {
+    right.score++;
+    prizeMoney(right);
+    startFlip(flipMsg, null);
+    return;
+  }
+  p.score++;
+  gainMana(p, MANA.pointGain);
+  prizeMoney(p);
+  popup('+1', sideX(p), 110, p.color, 30);
+  if (p.score >= winScore()) endMatch(p);
+}
+// ---------------- POINT SACRIFICE (a cutscene) ----------------
+// The sacrificer carries the other paddle to a cliff edge, balanced on top in a T, and throws it off.
+// Back in the game, both players have lost a point.
+const SACRIFICE = { walkStart: 0.9, walkEnd: 2.7, windEnd: 3.2, fallEnd: 5.6, total: 6.6, cliffY: 390, edgeX: 610 };
+function startSacrifice(p) {
+  const victim = opp(p), S = SACRIFICE;
+  let t = 0, thrown = null, splashed = false;
+  const drops = [];
+  [330, 262, 196].forEach((f, i) => tone(f, 0.35, 'triangle', 0.05, i * 0.3));
+
+  function finish() {
+    endMinigame();
+    for (const q of [p, victim]) {
+      q.score = Math.max(0, q.score - 1);
+      popup('−1', q === left ? W / 2 - 100 : W / 2 + 100, 120, '#f87171', 30);
+    }
+    tone(150, 0.4, 'sawtooth', 0.04);
+  }
+  // Where the sacrificer stands (in the scene's own left-to-right coordinates)
+  const walkerX = () => {
+    if (t < S.walkStart) return 160;
+    const k = Math.min(1, (t - S.walkStart) / (S.walkEnd - S.walkStart));
+    return 160 + (S.edgeX - 60 - 160) * (k * (2 - k));
+  };
+
+  startMinigame({
+    name: 'sacrifice',
+    update(dt) {
+      t += dt;
+      if (t >= S.windEnd && !thrown) {
+        const x = walkerX();
+        thrown = { x, y: S.cliffY - PADDLE.h - 22, vx: 300, vy: -430, rot: -0.4, spin: 7 };
+        tone(500, 0.15, 'square', 0.04); tone(250, 0.6, 'sawtooth', 0.03, 0.15);
+      }
+      if (thrown) {
+        thrown.vy += 900 * dt; thrown.x += thrown.vx * dt; thrown.y += thrown.vy * dt; thrown.rot += thrown.spin * dt;
+        if (!splashed && thrown.y > H - 50) {
+          splashed = true;
+          for (let k = 0; k < 30; k++) drops.push({ x: thrown.x, y: H - 50, vx: (Math.random() - 0.5) * 300, vy: -150 - Math.random() * 250, life: 1 });
+          tone(90, 0.5, 'triangle', 0.06);
+        }
+      }
+      for (const d of drops) { d.vy += 700 * dt; d.x += d.vx * dt; d.y += d.vy * dt; d.life -= dt; }
+      if (t >= S.total) finish();
+    },
+    draw() {
+      // Sunset sky
+      const sky = ctx.createLinearGradient(0, 0, 0, H);
+      sky.addColorStop(0, '#1e1b4b'); sky.addColorStop(0.55, '#9d174d'); sky.addColorStop(0.8, '#f97316');
+      ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+      ctx.save();
+      if (p === right) { ctx.translate(W, 0); ctx.scale(-1, 1); }     // the right player's cliff faces the other way
+      ctx.fillStyle = 'rgba(253,224,71,0.85)'; circle(820, 470, 70); ctx.fill();
+      // Sea
+      ctx.fillStyle = '#0c4a6e'; ctx.fillRect(0, H - 50, W, 50);
+      ctx.strokeStyle = 'rgba(186,230,253,0.5)'; ctx.lineWidth = 2;
+      for (let k = 0; k < 12; k++) { const wx = (k * 90 + clock * 30) % (W + 90) - 45; ctx.beginPath(); ctx.arc(wx, H - 44, 14, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke(); }
+      // Cliff
+      ctx.fillStyle = '#44403c';
+      ctx.beginPath(); ctx.moveTo(0, S.cliffY); ctx.lineTo(S.edgeX, S.cliffY); ctx.lineTo(S.edgeX - 12, S.cliffY + 40);
+      ctx.lineTo(S.edgeX + 8, S.cliffY + 90); ctx.lineTo(S.edgeX - 20, S.cliffY + 150); ctx.lineTo(S.edgeX - 5, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#4d7c0f'; ctx.fillRect(0, S.cliffY - 6, S.edgeX, 8);
+      // The sacrificer: walking with little feet and arms up
+      const x = walkerX(), walking = t > S.walkStart && t < S.walkEnd, bob = walking ? Math.abs(Math.sin(t * 12)) * 5 : 0;
+      const top = S.cliffY - PADDLE.h - 8 - bob;
+      ctx.fillStyle = '#e2e8f0';
+      const step = walking ? Math.sin(t * 12) * 6 : 0;
+      ctx.beginPath(); ctx.ellipse(x - 4 + step, S.cliffY - 4, 7, 4, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(x + 10 - step, S.cliffY - 4, 7, 4, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = p.color; ctx.shadowColor = p.color; ctx.shadowBlur = 18;
+      roundRect(x - PADDLE.w / 2 + 3, top, PADDLE.w, PADDLE.h, 7); ctx.fill(); ctx.shadowBlur = 0;
+      // The victim paddle, balanced on top to make a T (until it's thrown)
+      const wind = t > S.walkEnd && !thrown ? Math.min(1, (t - S.walkEnd) / (S.windEnd - S.walkEnd)) : 0;
+      if (!thrown) {
+        ctx.save();
+        ctx.translate(x + 3, top - 10 - wind * 14);
+        ctx.rotate(-wind * 0.5);
+        ctx.fillStyle = victim.color; ctx.shadowColor = victim.color; ctx.shadowBlur = 18;
+        roundRect(-PADDLE.h / 2, -PADDLE.w / 2, PADDLE.h, PADDLE.w, 7); ctx.fill(); ctx.shadowBlur = 0;
+        ctx.restore();
+      }
+      // Arms holding it up (they follow through after the throw)
+      ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+      const reach = thrown ? 18 : 0;
+      line(x + 3 - 6, top + 22, x + 3 - 22 + reach, top - 6 - wind * 14);
+      line(x + 3 + 6, top + 22, x + 3 + 22 + reach, top - 6 - wind * 14);
+      ctx.lineCap = 'butt';
+      // The thrown paddle tumbling down
+      if (thrown && !splashed) {
+        ctx.save(); ctx.translate(thrown.x, thrown.y); ctx.rotate(thrown.rot);
+        ctx.fillStyle = victim.color; ctx.shadowColor = victim.color; ctx.shadowBlur = 18;
+        roundRect(-PADDLE.h / 2, -PADDLE.w / 2, PADDLE.h, PADDLE.w, 7); ctx.fill(); ctx.shadowBlur = 0;
+        ctx.restore();
+      }
+      for (const d of drops) if (d.life > 0) { ctx.globalAlpha = d.life; ctx.fillStyle = '#bae6fd'; ctx.fillRect(d.x - 2, d.y - 2, 4, 4); }
+      ctx.globalAlpha = 1;
+      ctx.restore();
+      // Words (never mirrored)
+      const mx = q => p === right ? W - q : q;
+      if (thrown && !splashed) text('AAAAAAH!', mx(thrown.x), thrown.y - 30, 16, '#fef3c7', 900);
+      miniTitle('POINT SACRIFICE', `${playerName(p)} ${vsAI && p === left ? 'take' : 'takes'} ${vsAI && victim === left ? 'you' : playerName(victim).toLowerCase().replace('cpu', 'the CPU')} to the cliff…`, '#f87171', 60);
+      if (t > S.fallEnd) {
+        ctx.shadowColor = '#000'; ctx.shadowBlur = 10;
+        text('Both players lose a point', W / 2, H / 2 - 40, 30, '#fecaca', 900);
+        ctx.shadowBlur = 0;
+      }
+    },
+  });
+}
+
+// ---------------- COURT HEARINGS ----------------
+// Pay a filing fee to challenge the point your opponent just scored. During the hearing both
+// players can slip the judge cash: every bribe tips the scales. Then the gavel comes down.
+const COURT = {
+  fee: 40,              // to file the challenge
+  bribe: 10,            // each bribe
+  base: 0.4,            // chance of overturning the point with no bribes
+  perBribe: 0.06,       // each bribe tips that by 6% your way
+  hearing: 7,           // seconds the hearing lasts (bribing time)
+  cpuBribe: [0.25, 0.4, 0.55, 0.7],   // CPU's chance of bribing, twice a second, when the odds are against it
+};
+let lastPoint = null;   // { scorer, open }: the most recent point, and whether it can still be challenged
+function courtProblem(p) {
+  if (mode !== 'play') return 'Not now';
+  if (!lastPoint || !lastPoint.open || lastPoint.scorer !== opp(p) || opp(p).score < 1) return 'No point to challenge';
+  if (p.cash < COURT.fee) return `Costs $${COURT.fee}`;
+  return null;
+}
+function tryCourt(p) {
+  const problem = courtProblem(p);
+  if (problem) { p.stimMsg = problem; p.stimMsgTimer = 1.4; p.msg = problem; p.msgTimer = 1.4; tone(140, 0.12, 'square', 0.04); return false; }
+  startCourt(p);
+  return true;
+}
+function drawGavelIcon(cx, cy, s) {
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(-0.6);
+  ctx.fillStyle = '#92400e'; ctx.fillRect(-s * 0.05, -s * 0.05, s * 0.1, s * 0.5);          // handle
+  ctx.fillStyle = '#b45309'; roundRect(-s * 0.3, -s * 0.22, s * 0.6, s * 0.2, 3); ctx.fill(); // head
+  ctx.fillStyle = '#fbbf24'; ctx.fillRect(-s * 0.3, -s * 0.22, s * 0.06, s * 0.2); ctx.fillRect(s * 0.24, -s * 0.22, s * 0.06, s * 0.2);
+  ctx.restore();
+}
+function startCourt(challenger) {
+  const defender = opp(challenger);
+  challenger.cash -= COURT.fee;
+  lastPoint.open = false;
+  const bribes = new Map([[left, 0], [right, 0]]);
+  let t = 0, phase = 'hearing', overturned = null, cpuClock = 0.8;
+  const chance = () => Math.max(0.05, Math.min(0.95, COURT.base + COURT.perBribe * (bribes.get(challenger) - bribes.get(defender))));
+  [196, 247, 294].forEach((f, i) => tone(f, 0.25, 'triangle', 0.05, i * 0.15));
+
+  function bribe(p) {
+    if (phase !== 'hearing') return;
+    if (p.cash < COURT.bribe) { tone(140, 0.1, 'square', 0.04); return; }
+    p.cash -= COURT.bribe;
+    bribes.set(p, bribes.get(p) + 1);
+    popup(`BRIBE $${COURT.bribe}`, p === left ? W / 2 - 150 : W / 2 + 150, 300, '#4ade80', 16);
+    tone(1500, 0.04, 'square', 0.03); tone(1900, 0.06, 'square', 0.03, 0.04);
+  }
+  function finish() {
+    endMinigame();
+    if (overturned) {
+      defender.score = Math.max(0, defender.score - 1);
+      popup('POINT OVERTURNED!', sideX(defender), 150, '#fbbf24', 22);
+      popup('−1', defender === left ? W / 2 - 100 : W / 2 + 100, 120, '#f87171', 30);
+    } else popup('THE POINT STANDS', sideX(challenger), 150, '#94a3b8', 20);
+  }
+
+  startMinigame({
+    name: 'court',
+    onKey(k) {
+      if (vsAI) { if (k === 'e' || k === ' ' || k === 'Enter' || k === 'b') bribe(left); }
+      else if (k === 'e' || k === ' ') bribe(left);
+      else if (k === 'Enter') bribe(right);
+    },
+    update(dt) {
+      t += dt;
+      if (phase === 'hearing') {
+        if (vsAI && (cpuClock -= dt) <= 0) {
+          cpuClock = 0.5;
+          const cpuWins = right === challenger ? chance() : 1 - chance();
+          if (cpuWins < 0.6 && right.cash >= COURT.bribe && Math.random() < COURT.cpuBribe[diffIndex]) bribe(right);
+        }
+        if (t >= COURT.hearing) { phase = 'gavel'; t = 0; overturned = Math.random() < chance(); }
+      } else if (phase === 'gavel') {
+        if (t >= 0.8) { phase = 'verdict'; t = 0; tone(80, 0.3, 'square', 0.07); shake = 0.25;
+                        (overturned ? [523, 659, 784] : [300, 250]).forEach((f, i) => tone(f, 0.18, 'square', 0.04, 0.1 + i * 0.12)); }
+      } else if (t >= 2.2) finish();
+    },
+    draw() {
+      // Wood-panelled courtroom
+      ctx.fillStyle = '#3b2412'; ctx.fillRect(0, 0, W, H);
+      for (let x = 0; x < W; x += 80) { ctx.fillStyle = x % 160 ? '#432914' : '#4a2e17'; ctx.fillRect(x, 0, 80, H); }
+      ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fillRect(0, 0, W, H);
+      miniTitle('COURT IS IN SESSION', `${playerName(challenger)} ${vsAI && challenger === left ? 'challenge' : 'challenges'} ${vsAI && defender === left ? 'your' : playerName(defender) + "'s"} last point`, '#fbbf24', 46);
+      // Judge behind the bench
+      const jx = W / 2, jy = 230;
+      ctx.fillStyle = '#1f2937'; ctx.beginPath(); ctx.ellipse(jx, jy + 40, 50, 40, 0, Math.PI, 0); ctx.fill();   // robe
+      ctx.fillStyle = '#f1f5f9';                                                                                 // wig
+      for (const [dx, dy] of [[-22, 0], [22, 0], [-26, 16], [26, 16], [-24, 30], [24, 30]]) { circle(jx + dx, jy + dy, 11); ctx.fill(); }
+      ctx.fillStyle = '#fcd9b6'; circle(jx, jy, 22); ctx.fill();                                                 // face
+      ctx.fillStyle = '#f1f5f9'; ctx.beginPath(); ctx.ellipse(jx, jy - 18, 24, 12, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#111'; circle(jx - 8, jy, 2.5); ctx.fill(); circle(jx + 8, jy, 2.5); ctx.fill();
+      ctx.strokeStyle = '#111'; ctx.lineWidth = 2; line(jx - 6, jy + 11, jx + 6, jy + 11);
+      ctx.fillStyle = '#7c4a21'; roundRect(jx - 170, jy + 50, 340, 90, 8); ctx.fill();                          // bench
+      ctx.fillStyle = '#8b5a2b'; ctx.fillRect(jx - 170, jy + 50, 340, 12);
+      // Gavel (raised, then bangs)
+      const bang = phase === 'gavel' ? Math.min(1, t / 0.8) : phase === 'verdict' ? 1 : 0;
+      ctx.save(); ctx.translate(jx + 90, jy + 50); ctx.rotate(-1.1 + bang * 1.1); drawGavelIcon(0, -20, 60); ctx.restore();
+      // Scales of justice, tipping with the odds (left pan = left player)
+      const c = chance(), leftOdds = challenger === left ? c : 1 - c, tilt = (0.5 - leftOdds) * 0.7;
+      const sx = W / 2, sy = 120;
+      ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 3; line(sx, sy - 6, sx, sy + 34);
+      ctx.save(); ctx.translate(sx, sy); ctx.rotate(tilt);
+      line(-70, 0, 70, 0);
+      for (const [dx, p] of [[-70, left], [70, right]]) {
+        line(dx, 0, dx - 14, 22); line(dx, 0, dx + 14, 22);
+        ctx.fillStyle = p.color; ctx.beginPath(); ctx.ellipse(dx, 24, 18, 5, 0, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+      // Lecterns
+      for (const p of [left, right]) {
+        const x = p === left ? 150 : W - 150, isCh = p === challenger;
+        ctx.fillStyle = '#5b3a1e'; roundRect(x - 90, 380, 180, 130, 10); ctx.fill();
+        ctx.fillStyle = p.color; ctx.fillRect(x - 90, 380, 180, 6);
+        text(playerName(p), x, 410, 20, p.color, 900);
+        text(isCh ? 'CHALLENGER' : 'DEFENDING THE POINT', x, 432, 11, '#fde68a', 800);
+        text(`Bribes: $${bribes.get(p) * COURT.bribe}`, x, 456, 15, '#4ade80', 800);
+        text(`Cash: $${p.cash}`, x, 476, 12, '#cbd5e1', 700);
+        const hint = vsAI ? (p === left ? 'E / Space / Enter: bribe $' + COURT.bribe : 'CPU') : (p === left ? 'E: bribe $' + COURT.bribe : 'Enter: bribe $' + COURT.bribe);
+        text(hint, x, 498, 11, '#e2e8f0', 700);
+      }
+      // Odds and timer
+      const pct = Math.round(c * 100);
+      text(`Chance the point is overturned: ${pct}%`, W / 2, 400, 16, '#fde68a', 800);
+      const bw = 260, bx = W / 2 - bw / 2;
+      ctx.fillStyle = 'rgba(0,0,0,0.4)'; roundRect(bx, 414, bw, 12, 6); ctx.fill();
+      ctx.fillStyle = '#fbbf24'; roundRect(bx, 414, bw * c, 12, 6); ctx.fill();
+      if (phase === 'hearing') text(`Verdict in ${Math.ceil(COURT.hearing - t)}s`, W / 2, 450, 14, '#e2e8f0', 700);
+      if (phase === 'verdict') {
+        ctx.shadowColor = '#000'; ctx.shadowBlur = 12;
+        text(overturned ? 'OVERTURNED!' : 'THE POINT STANDS', W / 2, 545, 40, overturned ? '#fbbf24' : '#e2e8f0', 900);
+        ctx.shadowBlur = 0;
+      }
+    },
+  });
+}
+
+function startShootout(caller) {
+  const angDist = (a, b) => { const d = ((a - b) % (Math.PI * 2) + Math.PI * 3) % (Math.PI * 2) - Math.PI; return Math.abs(d); };
+  const mk = p => ({ p, needle: -Math.PI / 2, zone: 0, jam: 0, inZone: false, cpuFireAt: -1, flash: 0 });
+  const st = [mk(left), mk(right)];
+  const newZone = s => { s.zone = s.needle + Math.PI * (0.6 + Math.random() * 1.2); };
+  st.forEach(newZone);
+  let t = 0, phase = 'ready', shooter = null, endTimer = 0;
+  popup('SHOOTOUT!', W / 2, 150, '#facc15', 28);
+  [300, 300, 600].forEach((f, i) => tone(f, 0.12, 'square', 0.04, i * 0.18));
+
+  function fire(s) {
+    if (phase !== 'duel' || s.jam > 0) return;
+    if (angDist(s.needle, s.zone) <= SHOOTOUT.zone) {
+      shooter = s; phase = 'result'; s.flash = 0.3;
+      const o = st.find(q => q !== s);
+      burst(sideX(o.p), SHOOTOUT.ringY, '#fde047', 30, 300);
+      shake = 0.35;
+      tone(70, 0.25, 'sawtooth', 0.09); tone(45, 0.35, 'triangle', 0.08, 0.02);
+    } else {
+      s.jam = SHOOTOUT.jam; newZone(s);
+      tone(160, 0.1, 'square', 0.05); tone(120, 0.12, 'square', 0.04, 0.06);
+    }
+  }
+  function finish() {
+    endMinigame();
+    if (!shooter) { popup('NOBODY HIT', W / 2, 150, COLORS.text, 22); return; }
+    const loser = opp(shooter.p);
+    loser.frozen = spellById('gun').freezeTime;
+    popup('FROZEN!', sideX(loser), 185, '#7dd3fc', 22);
+    awardPoint(shooter.p, 'The pitch flipped! The CPU wins the shootout.');
+  }
+
+  startMinigame({
+    name: 'shootout',
+    onKey(k) {
+      if (vsAI) { if (k === 'e' || k === ' ' || k === 'Enter') fire(st[0]); }
+      else if (k === 'e' || k === ' ') fire(st[0]);
+      else if (k === 'Enter') fire(st[1]);
+    },
+    update(dt) {
+      t += dt;
+      if (phase === 'ready') {
+        if (t >= SHOOTOUT.ready) { phase = 'duel'; t = 0; tone(900, 0.2, 'square', 0.05); }
+        return;
+      }
+      for (const s of st) s.flash = Math.max(0, s.flash - dt);
+      if (phase === 'result') { endTimer += dt; if (endTimer >= 1.8) finish(); return; }
+      for (const s of st) {
+        s.needle += SHOOTOUT.spin * dt;
+        s.jam = Math.max(0, s.jam - dt);
+        const inZone = angDist(s.needle, s.zone) <= SHOOTOUT.zone;
+        if (vsAI && s.p === right) {
+          // The CPU decides on each pass through its zone whether it pulls the trigger in time.
+          if (inZone && !s.inZone) s.cpuFireAt = Math.random() < SHOOTOUT.cpuHit[diffIndex] ? Math.random() * 0.12 : -1;
+          if (inZone && s.cpuFireAt >= 0 && (s.cpuFireAt -= dt) <= 0) { s.cpuFireAt = -1; fire(s); }
+        }
+        s.inZone = inZone;
+        if (phase !== 'duel') return;
+      }
+      if (t >= SHOOTOUT.maxTime) { phase = 'result'; endTimer = 0.6; }
+    },
+    draw() {
+      ctx.fillStyle = 'rgba(38,22,8,0.88)'; ctx.fillRect(0, 0, W, H);
+      miniTitle('SHOOTOUT!', `${playerName(caller)} drew on a drawn gun. Fire when your needle is in the green!`, '#facc15');
+      for (const s of st) drawShootoutRing(s, phase === 'result' && shooter && shooter !== s);
+      if (phase === 'ready') {
+        text(t < SHOOTOUT.ready * 0.6 ? 'READY…' : 'DRAW!', W / 2, SHOOTOUT.ringY, 44, '#fde68a', 900);
+      } else if (phase === 'result') {
+        if (shooter) {
+          if (endTimer < 0.25) {                       // tracer
+            const o = st.find(q => q !== shooter);
+            ctx.strokeStyle = '#fde047'; ctx.lineWidth = 5; ctx.shadowColor = '#fbbf24'; ctx.shadowBlur = 20;
+            line(sideX(shooter.p), SHOOTOUT.ringY, sideX(o.p), SHOOTOUT.ringY); ctx.shadowBlur = 0;
+          }
+          ctx.shadowColor = shooter.p.color; ctx.shadowBlur = 30;
+          text(`${playerName(shooter.p)} ${vsAI && shooter.p === left ? 'win' : 'wins'} the shootout!`, W / 2, H - 70, 34, shooter.p.color, 900);
+          ctx.shadowBlur = 0;
+        } else text('Nobody hit. A draw!', W / 2, H - 70, 30, COLORS.text, 900);
+      } else {
+        text(`${Math.max(0, Math.ceil(SHOOTOUT.maxTime - t))}`, W / 2, SHOOTOUT.ringY, 28, COLORS.dim, 800);
+      }
+    },
+  });
+
+  function drawShootoutRing(s, hit) {
+    const cx = sideX(s.p), cy = SHOOTOUT.ringY, R = SHOOTOUT.ringR;
+    text(playerName(s.p), cx, 170, 24, s.p.color, 800);
+    const hint = vsAI ? (s.p === left ? 'Press E, Space or Enter' : 'CPU') : (s.p === left ? 'Press E' : 'Press Enter');
+    text(hint, cx, 196, 13, COLORS.text, 600);
+    // Dial
+    ctx.fillStyle = 'rgba(15,10,5,0.85)'; circle(cx, cy, R + 14); ctx.fill();
+    ctx.strokeStyle = 'rgba(253,230,138,0.35)'; ctx.lineWidth = 2; circle(cx, cy, R + 14); ctx.stroke();
+    ctx.strokeStyle = 'rgba(253,230,138,0.25)'; ctx.lineWidth = 2;
+    for (let k = 0; k < 24; k++) {
+      const a = k * Math.PI / 12, r0 = k % 6 ? R - 4 : R - 12;
+      line(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0, cx + Math.cos(a) * R, cy + Math.sin(a) * R);
+    }
+    // Green zone
+    ctx.strokeStyle = s.jam > 0 ? 'rgba(74,222,128,0.3)' : '#4ade80'; ctx.lineWidth = 16;
+    ctx.shadowColor = '#4ade80'; ctx.shadowBlur = s.jam > 0 ? 0 : 14;
+    ctx.beginPath(); ctx.arc(cx, cy, R - 8, s.zone - SHOOTOUT.zone, s.zone + SHOOTOUT.zone); ctx.stroke();
+    ctx.shadowBlur = 0;
+    // Needle
+    ctx.strokeStyle = s.jam > 0 ? '#78716c' : '#ef4444'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    line(cx, cy, cx + Math.cos(s.needle) * (R + 4), cy + Math.sin(s.needle) * (R + 4));
+    ctx.lineCap = 'butt';
+    ctx.fillStyle = '#fde68a'; circle(cx, cy, 7); ctx.fill();
+    spellById('gun').icon(cx, cy + 40, 46);
+    if (s.flash > 0) { ctx.fillStyle = `rgba(253,224,71,${s.flash * 2})`; circle(cx, cy, R + 14); ctx.fill(); }
+    if (s.jam > 0 && !hit) text('JAMMED!', cx, cy + R + 40, 18, '#f87171', 900);
+    if (hit) { ctx.fillStyle = 'rgba(186,230,253,0.35)'; circle(cx, cy, R + 14); ctx.fill(); text('FROZEN', cx, cy + R + 40, 18, '#7dd3fc', 900); }
+  }
+}
+
+// ---------------- INVISI-ROULETTE ----------------
+// When both sides are invisible at once, a blue-and-pink roulette wheel spins.
+// Wherever the ball lands, that player's side becomes visible again.
+const ROULETTE = { segments: 16, wheelR: 150, pocketR: 104, trackR: 162 };
+function startRoulette() {
+  const seg = Math.PI * 2 / ROULETTE.segments, cx = W / 2, cy = H / 2 + 30;
+  let wa = Math.random() * Math.PI * 2, wv = 2.2;
+  let ba = Math.random() * Math.PI * 2, bv = -(9 + Math.random() * 3), br = ROULETTE.trackR;
+  let phase = 'spin', t = 0, offset = 0, result = null, lastSeg = -1;
+  const invis = spellById('invis');
+  tone(900, 0.15, 'sine', 0.05); tone(1200, 0.2, 'sine', 0.04, 0.1);
+
+  startMinigame({
+    name: 'roulette',
+    update(dt) {
+      t += dt;
+      wa += wv * dt; wv = Math.max(0.5, wv * Math.pow(0.8, dt));
+      if (phase === 'spin') {
+        ba += bv * dt; bv *= Math.pow(0.55, dt);
+        if (Math.abs(bv) < 1.6) { phase = 'drop'; t = 0; offset = ba - wa; }
+      } else if (phase === 'drop') {
+        offset += bv * dt; bv *= Math.pow(0.02, dt);
+        const k = Math.min(1, t / 0.7);
+        br = ROULETTE.trackR - (ROULETTE.trackR - (ROULETTE.wheelR + ROULETTE.pocketR) / 2) * k * k;
+        ba = wa + offset;
+        if (t >= 0.7) {
+          // Settle into the middle of the pocket the ball is over.
+          const rel = ((offset % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+          const idx = Math.floor(rel / seg);
+          offset = idx * seg + seg / 2;
+          result = idx % 2 === 0 ? left : right;
+          phase = 'result'; t = 0;
+          [660, 880, 1100].forEach((f, i) => tone(f, 0.15, 'square', 0.04, i * 0.1));
+        }
+      } else {
+        ba = wa + offset;
+        if (t >= 2.2) {
+          // The side the ball landed on becomes visible: the OTHER player's Invisi-Ball ends.
+          invis.timers.set(opp(result), 0);
+          endMinigame();
+          popup(`${playerName(result).toUpperCase()}${vsAI && result === left ? 'R SIDE' : "'S SIDE"} IS VISIBLE`, sideX(result), 150, result.color, 20);
+        }
+      }
+      const rel = (((ba - wa) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2), s = Math.floor(rel / seg);
+      if (s !== lastSeg) { lastSeg = s; if (phase !== 'result') tone(2000, 0.012, 'square', 0.015); }
+    },
+    draw() {
+      ctx.fillStyle = 'rgba(8,6,20,0.85)'; ctx.fillRect(0, 0, W, H);
+      miniTitle('INVISI-ROULETTE', 'Both sides went invisible! Where the ball lands, that side becomes visible again.', '#c084fc', 50);
+      // Legend
+      for (const p of [left, right]) {
+        const x = p === left ? 130 : W - 130;
+        ctx.fillStyle = p.color; roundRect(x - 60, cy - 50, 120, 36, 10); ctx.fill();
+        text(p === left ? 'BLUE' : 'PINK', x, cy - 32, 18, '#0b1020', 900);
+        text(playerName(p), x, cy + 6, 16, p.color, 800);
+        text(vsAI && p === left ? 'your side shows' : 'their side shows', x, cy + 26, 12, COLORS.dim, 600);
+      }
+      ctx.save();
+      ctx.translate(cx, cy);
+      // Wooden rim and ball track
+      ctx.fillStyle = '#5b3a1e'; circle(0, 0, ROULETTE.trackR + 14); ctx.fill();
+      ctx.fillStyle = '#3f2a14'; circle(0, 0, ROULETTE.trackR + 6); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)'; ctx.lineWidth = 2; circle(0, 0, ROULETTE.trackR); ctx.stroke();
+      // Pockets
+      for (let i = 0; i < ROULETTE.segments; i++) {
+        const a0 = wa + i * seg, a1 = a0 + seg;
+        ctx.fillStyle = i % 2 === 0 ? COLORS.left : COLORS.right;
+        ctx.beginPath(); ctx.arc(0, 0, ROULETTE.wheelR, a0, a1); ctx.arc(0, 0, ROULETTE.pocketR, a1, a0, true); ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = '#1e1b2e'; ctx.lineWidth = 2; ctx.stroke();
+      }
+      // Cone and spokes
+      const g = ctx.createRadialGradient(0, 0, 0, 0, 0, ROULETTE.pocketR);
+      g.addColorStop(0, '#475569'); g.addColorStop(1, '#0f172a');
+      ctx.fillStyle = g; circle(0, 0, ROULETTE.pocketR); ctx.fill();
+      ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 4;
+      for (let k = 0; k < 4; k++) { const a = wa + k * Math.PI / 2; line(0, 0, Math.cos(a) * 70, Math.sin(a) * 70); }
+      ctx.fillStyle = '#fbbf24'; circle(0, 0, 16); ctx.fill();
+      // Result glow
+      if (result && Math.floor(t * 6) % 2 === 0) {
+        ctx.strokeStyle = result.color; ctx.lineWidth = 6; ctx.shadowColor = result.color; ctx.shadowBlur = 25;
+        circle(0, 0, ROULETTE.trackR + 18); ctx.stroke(); ctx.shadowBlur = 0;
+      }
+      // Ball
+      ctx.shadowColor = '#fff'; ctx.shadowBlur = 12; ctx.fillStyle = '#fff';
+      circle(Math.cos(ba) * br, Math.sin(ba) * br, 8); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.restore();
+      if (result) {
+        ctx.shadowColor = result.color; ctx.shadowBlur = 24;
+        text(`${result === left ? 'BLUE' : 'PINK'}!  ${vsAI ? (result === left ? 'Your side' : "The CPU's side") : (result === left ? 'The left side' : 'The right side')} is visible again`,
+             W / 2, H - 28, 22, result.color, 900);
+        ctx.shadowBlur = 0;
+      }
+    },
+  });
+}
+
+// ---------- Drawing ----------
+// A flexed, buff arm growing out of one end of a paddle (Steroids). `end` is -1 for the top, 1 for the bottom.
+function drawBuffArm(p, end, len, tattoo, shrink = 0) {
+  const inward = p === left ? 1 : -1;                 // the side facing the pitch
+  const big = len / ROIDS.ext[1];                      // how pumped it is
+  const skin = '#e0a370', shade = '#b9774a', dark = '#7c4a2a';
+  ctx.save();
+  ctx.translate(p.x + PADDLE.w / 2, end < 0 ? p.y + shrink + 2 : p.y + PADDLE.h - shrink - 2);
+  ctx.scale(inward, -end);                              // draw it once: pointing "up", bulging to the right
+  // Sleeve where it joins the paddle
+  ctx.fillStyle = p.color; roundRect(-9, -6, 18, 10, 3); ctx.fill();
+  // Upper arm
+  ctx.fillStyle = skin; ctx.strokeStyle = dark; ctx.lineWidth = 1.5;
+  roundRect(-7, -len * 0.62, 14, len * 0.62, 6); ctx.fill(); ctx.stroke();
+  // Bicep bulge
+  const bx = 5, by = -len * 0.36, rx = 9 * Math.min(2, 0.9 + big * 0.4), ry = len * 0.26;
+  ctx.beginPath(); ctx.ellipse(bx, by, rx, ry, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.25)'; ctx.beginPath(); ctx.ellipse(bx + 2, by - ry * 0.35, rx * 0.4, ry * 0.3, 0, 0, Math.PI * 2); ctx.fill();
+  // Forearm bent back over the bicep, and a fist
+  ctx.fillStyle = skin; ctx.strokeStyle = dark;
+  ctx.save(); ctx.translate(0, -len * 0.6); ctx.rotate(0.35);
+  roundRect(-6, -len * 0.38, 12, len * 0.42, 5); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = shade; circle(1, -len * 0.4, 7.5 * Math.min(1.4, 0.8 + big * 0.25)); ctx.fill(); ctx.stroke();
+  ctx.restore();
+  // Anchor tattoo on the bicep
+  if (tattoo) {
+    ctx.save(); ctx.translate(bx, by); ctx.scale(inward * 1, -end);   // keep the anchor upright
+    const s = Math.min(rx, ry) * 0.9;
+    ctx.strokeStyle = '#1e3a8a'; ctx.fillStyle = '#1e3a8a'; ctx.lineWidth = 1.6; ctx.lineCap = 'round';
+    line(0, -s * 0.6, 0, s * 0.65);                               // shank
+    line(-s * 0.35, -s * 0.3, s * 0.35, -s * 0.3);                // stock
+    ctx.beginPath(); ctx.arc(0, -s * 0.75, s * 0.16, 0, Math.PI * 2); ctx.stroke();   // ring
+    ctx.beginPath(); ctx.arc(0, s * 0.2, s * 0.5, Math.PI * 0.15, Math.PI * 0.85); ctx.stroke();  // arms
+    ctx.beginPath(); ctx.moveTo(s * 0.55, s * 0.3); ctx.lineTo(s * 0.43, s * 0.48); ctx.lineTo(s * 0.62, s * 0.5); ctx.fill();   // flukes
+    ctx.beginPath(); ctx.moveTo(-s * 0.55, s * 0.3); ctx.lineTo(-s * 0.43, s * 0.48); ctx.lineTo(-s * 0.62, s * 0.5); ctx.fill();
+    ctx.lineCap = 'butt';
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawPaddle(p) {
+  const live = !['menu', 'difficulty', 'book'].includes(mode);   // menus show plain paddles
+  const arms = live ? armExt(p) : 0;
+  const shrink = live ? paddleShrink(p) : 0;            // cancer eats away at both ends
+  const top = p.y + shrink, len = PADDLE.h - 2 * shrink;
+  if (arms > 0) { drawBuffArm(p, -1, arms, true, shrink); drawBuffArm(p, 1, arms, false, shrink); }
+  const od = live && stimsOn && p.od > 0;
+  ctx.save();
+  if (od) {                                            // overdosed: slumped and grey
+    ctx.translate(p.x + PADDLE.w / 2, p.y + PADDLE.h / 2);
+    ctx.rotate(Math.sin(clock * 3) * 0.12);
+    ctx.translate(-(p.x + PADDLE.w / 2), -(p.y + PADDLE.h / 2));
+  }
+  ctx.shadowColor = p.color; ctx.shadowBlur = od ? 0 : 22;
+  ctx.fillStyle = od ? '#64748b' : p.color;
+  roundRect(p.x, top, PADDLE.w, len, Math.min(7, len / 2));
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  if (live && stimsOn && p.cancer) {
+    // Cancerous lumps, squeezed onto whatever is left of the paddle
+    for (const [dy, r] of [[14, 5], [33, 4], [52, 6], [74, 4.5], [88, 3.5]]) {
+      const pulse = 1 + Math.sin(clock * 3 + dy) * 0.12, ly = top + dy / PADDLE.h * len;
+      ctx.fillStyle = 'rgba(101,163,13,0.85)'; circle(p.x + PADDLE.w / 2 + (dy % 3 - 1) * 3, ly, r * pulse); ctx.fill();
+      ctx.fillStyle = 'rgba(54,83,20,0.9)'; circle(p.x + PADDLE.w / 2 + (dy % 3 - 1) * 3 + 1, ly + 1, r * pulse * 0.4); ctx.fill();
+    }
+  }
+  ctx.restore();
+  const cm = live ? crackMult(p) : 1;
+  if (cm > 1) {
+    // High: twitchy afterimages
+    for (let k = 1; k <= 2; k++) {
+      ctx.globalAlpha = 0.25 / k; ctx.fillStyle = '#f8fafc';
+      roundRect(p.x + (Math.random() - 0.5) * 8 * k, p.y + (Math.random() - 0.5) * 8 * k, PADDLE.w, PADDLE.h, 7); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  } else if (cm < 1) {
+    // Crashing: beads of sweat dripping off
+    for (let k = 0; k < 3; k++) {
+      const t = (clock * 0.8 + k / 3) % 1, sx = p.x + (k - 1) * 9 + PADDLE.w / 2, sy = p.y + 10 + k * 30 + t * 30;
+      ctx.globalAlpha = 1 - t; ctx.fillStyle = '#bae6fd';
+      ctx.beginPath(); ctx.moveTo(sx, sy - 5); ctx.quadraticCurveTo(sx + 4, sy + 1, sx, sy + 3); ctx.quadraticCurveTo(sx - 4, sy + 1, sx, sy - 5); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+  if (live && stimsOn && p.rehab > 0) {
+    // Rehab: wrapped in a hospital blanket
+    ctx.fillStyle = 'rgba(248,250,252,0.9)'; roundRect(p.x - 5, p.y + 8, PADDLE.w + 10, PADDLE.h - 16, 6); ctx.fill();
+    ctx.fillStyle = '#ef4444'; ctx.fillRect(p.x + PADDLE.w / 2 - 2.5, p.y + PADDLE.h / 2 - 9, 5, 18); ctx.fillRect(p.x + PADDLE.w / 2 - 9, p.y + PADDLE.h / 2 - 2.5, 18, 5);
+    text(`REHAB ${p.rehab.toFixed(1)}`, p.x + PADDLE.w / 2 + (p === left ? 30 : -30), p.y - 14, 11, '#f8fafc', 800);
+  }
+  if (od) {
+    for (let k = 0; k < 3; k++) {                       // dizzy swirl
+      const a = clock * 4 + k * Math.PI * 2 / 3;
+      ctx.fillStyle = '#e879f9'; circle(p.x + PADDLE.w / 2 + Math.cos(a) * 16, p.y - 14 + Math.sin(a) * 5, 3); ctx.fill();
+    }
+    text('OD', p.x + PADDLE.w / 2, p.y - 30, 12, '#e879f9', 900);
+  }
+  if (p.frozen > 0 && (p.frozen > 0.6 || Math.floor(p.frozen * 10) % 2 === 0)) {
+    // Encased in ice
+    ctx.fillStyle = 'rgba(224,242,254,0.75)'; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+    roundRect(p.x - 6, p.y - 6, PADDLE.w + 12, PADDLE.h + 12, 8); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = 'rgba(125,211,252,0.9)'; ctx.lineWidth = 1.5;
+    for (let k = 0; k < 4; k++) {
+      const yy = p.y + 10 + k * 24;
+      line(p.x - 4, yy, p.x + PADDLE.w + 4, yy + 10);
+    }
+    text(p.frozen.toFixed(1), p.x + PADDLE.w / 2, p.y - 16, 12, '#bae6fd', 800);
+  }
+}
+
+function drawBall(b) {
+  if (b.state === 'out') return;
+  if (b.state === 'serve' && Math.floor(b.serveTimer * 8) % 2 === 1) return; // blink before serving
+  if (isHidden(b)) return;
+  // While someone is tripping, the real ball looks just as yellow as the decoy.
+  const color = stimsOn && tripTint(b) ? '#facc15' : pitch()[b.colorKey];
+  if (stimsOn && b.spikedBy && b.state === 'live' && Math.random() < 0.3) {   // a faint shimmer on a spiked ball
+    particles.push({ x: b.x + (Math.random() - 0.5) * 10, y: b.y + (Math.random() - 0.5) * 10, vx: 0, vy: -20, life: 0.4, max: 0.4,
+                     color: Math.random() < 0.5 ? '#c084fc' : '#fde047' });
+  }
+  b.trail.forEach((t, i) => {
+    if (isHidden(b, t.x)) return;
+    const a = (i + 1) / b.trail.length;
+    ctx.globalAlpha = a * 0.3;
+    ctx.fillStyle = color;
+    circle(t.x, t.y, b.r * a); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+  if (b.onFire) {
+    // Burning ball: a flickering halo of flame
+    const g = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.r * 3);
+    g.addColorStop(0, 'rgba(253,224,71,0.9)'); g.addColorStop(0.45, 'rgba(249,115,22,0.6)'); g.addColorStop(1, 'rgba(239,68,68,0)');
+    ctx.fillStyle = g; circle(b.x, b.y, b.r * (2.7 + Math.sin(clock * 25) * 0.3)); ctx.fill();
+  }
+  ctx.shadowColor = b.onFire ? '#f97316' : color; ctx.shadowBlur = 24;
+  ctx.fillStyle = b.onFire ? '#fb923c' : color;
+  circle(b.x, b.y, b.r); ctx.fill();
+  ctx.shadowBlur = 0;
+}
+
+// The spell panel in each player's bottom corner.
+function drawSpellHud(p) {
+  const pw = 240, ph = 98, x = p === left ? 64 : W - 64 - pw, y = H - ph - 8;
+  const burning = p.burnout > 0;
+  const sel = SPELLS[p.sel];
+
+  // Panel
+  ctx.fillStyle = 'rgba(8,12,24,0.74)';
+  roundRect(x, y, pw, ph, 12); ctx.fill();
+  ctx.strokeStyle = burning ? (Math.floor(clock * 6) % 2 ? '#ef4444' : 'rgba(239,68,68,0.35)')
+                  : p.castFlash > 0 ? '#ffffff' : withAlpha(p.color, 0.45);
+  ctx.lineWidth = 2; ctx.stroke();
+
+  // Spell slots (scrolls when there are more than 5 spells)
+  const n = SPELLS.length, vis = Math.min(5, n), size = 36, gap = 8;
+  const first = Math.max(0, Math.min(n - vis, p.sel - 2));
+  const total = vis * size + (vis - 1) * gap, sx = x + (pw - total) / 2, sy = y + 10;
+  for (let i = 0; i < vis; i++) {
+    const idx = first + i, s = SPELLS[idx], isSel = idx === p.sel;
+    const bx = sx + i * (size + gap), cx = bx + size / 2, cy = sy + size / 2;
+    const ready = !castProblem(p, s);
+    ctx.fillStyle = isSel ? 'rgba(30,41,59,0.95)' : 'rgba(15,23,42,0.9)';
+    roundRect(bx, sy, size, size, 8); ctx.fill();
+    if (isSel) { ctx.shadowColor = s.color; ctx.shadowBlur = 12; }
+    ctx.strokeStyle = isSel ? s.color : 'rgba(148,163,184,0.3)';
+    ctx.lineWidth = isSel ? 2.5 : 1.5; ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = ready ? 1 : 0.4;
+    s.icon(cx, cy, 30);
+    ctx.globalAlpha = 1;
+    const cd = p.cooldowns[s.id] || 0;
+    if (cd > 0) {                                       // cooldown sweep
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.beginPath(); ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, size * 0.62, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (cd / s.cooldown));
+      ctx.closePath();
+      ctx.save(); roundRect(bx, sy, size, size, 8); ctx.clip(); ctx.fill(); ctx.restore();
+      text(String(Math.ceil(cd)), cx, cy, 13, '#fff', 800);
+    }
+    const badge = s.badge && s.badge(p);              // e.g. Bomb's "in a row" pips
+    if (badge && badge.filled > 0) {
+      for (let j = 0; j < badge.total; j++) {
+        ctx.fillStyle = j < badge.filled ? badge.color : 'rgba(148,163,184,0.3)';
+        circle(cx - (badge.total - 1) * 4 + j * 8, sy + size + 3.5, 2.3); ctx.fill();
+      }
+    }
+  }
+  if (first > 0) text('‹', sx - 10, sy + size / 2, 18, COLORS.dim, 700);
+  if (first + vis < n) text('›', sx + total + 10, sy + size / 2, 18, COLORS.dim, 700);
+
+  // Selected spell name and its current cost
+  const cost = spellCost(p, sel), afford = p.mana >= cost;
+  text(sel.name.toUpperCase(), x + 14, y + 59, 12, sel.color, 800, 'left');
+  const nameW = ctx.measureText(sel.name.toUpperCase()).width;
+  text(String(cost), x + 22 + nameW, y + 59, 12, afford ? COLORS.mana : '#f87171', 700, 'left');
+
+  // Flow pips
+  for (let i = 0; i < MANA.flowMax; i++) {
+    const px = x + pw - 16 - (MANA.flowMax - 1 - i) * 11, py = y + 59;
+    ctx.fillStyle = i < p.flow ? '#facc15' : 'rgba(148,163,184,0.25)';
+    ctx.beginPath(); ctx.moveTo(px, py - 4.5); ctx.lineTo(px + 4.5, py); ctx.lineTo(px, py + 4.5); ctx.lineTo(px - 4.5, py); ctx.fill();
+  }
+  text('FLOW', x + pw - 16 - (MANA.flowMax - 1) * 11 - 10, y + 59, 9, COLORS.dim, 700, 'right');
+
+  // Mana bar, with the selected spell's cost previewed on it
+  const bx = x + 14, bw = pw - 28, by = y + 70, bh = 11;
+  ctx.fillStyle = 'rgba(148,163,184,0.15)';
+  roundRect(bx, by, bw, bh, 4); ctx.fill();
+  const mw = bw * p.mana / MANA.max;
+  if (mw > 0) {
+    const g = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+    g.addColorStop(0, '#38bdf8'); g.addColorStop(1, '#818cf8');
+    ctx.fillStyle = g; roundRect(bx, by, mw, bh, 4); ctx.fill();
+  }
+  const cw = bw * Math.min(1, cost / MANA.max);
+  if (afford) { ctx.fillStyle = 'rgba(255,255,255,0.3)'; ctx.fillRect(bx + mw - cw, by, cw, bh); }
+  else { ctx.fillStyle = '#f87171'; ctx.fillRect(bx + cw - 1, by - 2, 2, bh + 4); }
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  for (let i = 1; i < 10; i++) ctx.fillRect(bx + bw * i / 10, by, 1, bh);
+  text(String(Math.floor(p.mana)), bx + bw - 4, by + bh / 2 + 0.5, 9.5, '#fff', 800, 'right');
+
+  // Heat bar
+  const hy = by + bh + 4;
+  ctx.fillStyle = 'rgba(148,163,184,0.12)'; ctx.fillRect(bx, hy, bw, 4);
+  const hg = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+  hg.addColorStop(0, '#f59e0b'); hg.addColorStop(1, '#ef4444');
+  ctx.fillStyle = hg; ctx.fillRect(bx, hy, bw * Math.min(1, p.heat / MANA.burnoutAt), 4);
+
+  // Burnout overlay
+  if (burning) {
+    ctx.fillStyle = 'rgba(8,12,24,0.7)'; ctx.fillRect(x + 6, sy - 2, pw - 12, size + 4);
+    text(`BURNOUT  ${Math.ceil(p.burnout)}`, x + pw / 2, sy + size / 2, 16, '#ef4444', 800);
+  }
+
+  // Message or key hint above the panel
+  ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6;
+  if (p.msgTimer > 0) text(p.msg, x + pw / 2, y - 12, 13, '#fca5a5', 700);
+  else {
+    const hint = vsAI ? (p === left ? 'A/D or ←/→ choose  ·  E / Space cast' : 'CPU')
+                      : (p === left ? 'A/D choose  ·  E cast' : '←/→ choose  ·  Enter cast');
+    text(hint, x + pw / 2, y - 12, 11, 'rgba(226,232,240,0.7)', 600);
+  }
+  ctx.shadowBlur = 0;
+}
+
+// The stimulant panel in each player's top corner.
+function drawStimHud(p) {
+  const pw = 240, ph = 86, x = p === left ? 64 : W - 64 - pw, y = 8;
+  const sel = selectedStim(p);
+  ctx.fillStyle = 'rgba(20,8,12,0.72)';
+  roundRect(x, y, pw, ph, 10); ctx.fill();
+  ctx.strokeStyle = p.od > 0 ? (Math.floor(clock * 6) % 2 ? '#e879f9' : 'rgba(232,121,249,0.35)')
+                  : p.stimFlash > 0 ? '#fff' : 'rgba(239,68,68,0.4)';
+  ctx.lineWidth = 2; ctx.stroke();
+  // Slots (Sell and Rehab only appear once you're addicted)
+  const size = 24, gap = 5;
+  visibleStims(p).forEach((s, i) => {
+    const bx = x + 8 + i * (size + gap), isSel = s === sel, cx = bx + size / 2, cy = y + 6 + size / 2;
+    ctx.fillStyle = isSel ? 'rgba(60,20,30,0.95)' : 'rgba(30,12,18,0.9)';
+    roundRect(bx, y + 6, size, size, 6); ctx.fill();
+    ctx.strokeStyle = isSel ? s.color : 'rgba(148,163,184,0.25)'; ctx.lineWidth = isSel ? 2 : 1; ctx.stroke();
+    ctx.globalAlpha = stimProblem(p, s) ? 0.35 : 1;
+    s.icon(cx, cy, 20);
+    ctx.globalAlpha = 1;
+    if (s.id === 'cure' && !p.research.unlocked) text('?', cx + 7, cy + 7, 10, '#94a3b8', 900);
+  });
+  // Selected stimulant and its price
+  const price = sel.id === 'sell' ? `${sel.cost} Chem → $${crackPrice(p)} (${p.flow} pips)`
+              : sel.price ? `$${sel.price} + ${sel.points} point`
+              : sel.points ? `${sel.points} points` : `${sel.cost} Chem`;
+  text(sel.name.toUpperCase(), x + 10, y + 41, 11, sel.color, 800, 'left');
+  const nameW = ctx.measureText(sel.name.toUpperCase()).width;
+  text(price, x + 16 + nameW, y + 41, 9.5, sel.id === 'sell' ? '#86efac' : sel.points ? '#fca5a5' : '#86efac', 700, 'left');
+  // Status: the most pressing thing about this player
+  const r = p.research, cm = crackMult(p);
+  const [status, sc] =
+    p.od > 0 ? [`OVERDOSE ${Math.ceil(p.od)}`, '#e879f9'] :
+    p.rehab > 0 ? [`REHAB ${Math.ceil(p.rehab)}`, '#f8fafc'] :
+    p.cancer ? ['CANCER', '#a3e635'] :
+    cm !== 1 || p.crackL > 0 ? [`${cm > 1 ? 'HIGH' : cm < 1 ? 'CRASH' : 'OK'} ${Math.round(cm * 100)}%`, cm > 1 ? '#e0f2fe' : cm < 1 ? '#94a3b8' : '#e2e8f0'] :
+    p.roidMoves > 0 ? [`BUFF ×${p.roidMoves}`, '#f87171'] :
+    r.active > 0 ? [`LAB ${Math.ceil(r.active)}s`, '#34d399'] :
+    r.unlocked ? ['CURE READY', '#93c5fd'] : [`${r.done} SESSION${r.done === 1 ? '' : 'S'}`, '#94a3b8'];
+  text(status, x + pw - 8, y + 18, 10, sc, 800, 'right');
+  if (p.crackL > 0) text(`ADDICTED ${p.crackL}`, x + pw - 8, y + 30, 8.5, '#fca5a5', 800, 'right');
+  // Chem bar
+  const bx = x + 8, bw = pw - 16, by = y + 50;
+  ctx.fillStyle = 'rgba(148,163,184,0.15)'; roundRect(bx, by, bw, 8, 3); ctx.fill();
+  const g = ctx.createLinearGradient(bx, 0, bx + bw, 0); g.addColorStop(0, '#22c55e'); g.addColorStop(1, '#a3e635');
+  ctx.fillStyle = g; roundRect(bx, by, bw * p.chem / CHEM.max, 8, 3); ctx.fill();
+  if (sel.cost && p.chem < sel.cost) { ctx.fillStyle = '#f87171'; ctx.fillRect(bx + bw * sel.cost / CHEM.max - 1, by - 2, 2, 12); }
+  text(`CHEM ${Math.floor(p.chem)}`, bx + bw - 3, by + 4.5, 8, '#052e16', 900, 'right');
+  // Dose bar: overdose at the end
+  const dy = by + 11;
+  ctx.fillStyle = 'rgba(148,163,184,0.12)'; ctx.fillRect(bx, dy, bw, 4);
+  const dg = ctx.createLinearGradient(bx, 0, bx + bw, 0); dg.addColorStop(0, '#c084fc'); dg.addColorStop(1, '#e879f9');
+  ctx.fillStyle = dg; ctx.fillRect(bx, dy, bw * Math.min(1, p.dose / CHEM.doseMax), 4);
+  if (sel.inject && !stimProblem(p, sel)) {                // preview of the dose this would add
+    ctx.fillStyle = p.dose + sel.dose > CHEM.doseMax ? 'rgba(248,113,113,0.6)' : 'rgba(255,255,255,0.25)';
+    const d0 = bw * Math.min(1, p.dose / CHEM.doseMax);
+    ctx.fillRect(bx + d0, dy, Math.min(bw - d0, bw * sel.dose / CHEM.doseMax), 4);
+  }
+  // Size meter: paddle length compared with normal (steroids grow it, cancer shrinks it)
+  const len = paddleLength(p), maxSize = (PADDLE.h + 2 * ROIDS.ext[ROIDS.ext.length - 1]) / PADDLE.h;
+  const sy = dy + 10, sx = bx + 30, sw = bw - 66;
+  text('SIZE', bx, sy + 4, 9, '#cbd5e1', 800, 'left');
+  ctx.fillStyle = 'rgba(148,163,184,0.15)'; roundRect(sx, sy, sw, 8, 3); ctx.fill();
+  const sc2 = len < 1 ? '#a3e635' : len > 1 ? '#f87171' : '#e2e8f0';
+  ctx.fillStyle = sc2; roundRect(sx, sy, Math.max(4, sw * Math.min(1, len / maxSize)), 8, 3); ctx.fill();
+  if (len < 1 && Math.floor(clock * 3) % 2) { ctx.fillStyle = 'rgba(163,230,53,0.35)'; roundRect(sx, sy, sw * len / maxSize, 8, 3); ctx.fill(); }
+  ctx.fillStyle = '#fff'; ctx.fillRect(sx + sw / maxSize - 1, sy - 2, 2, 12);       // the 100% mark
+  text(`${Math.round(len * 100)}%`, bx + bw, sy + 4, 10, sc2, 900, 'right');
+  // Message or key hint under the panel
+  ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6;
+  if (p.stimMsgTimer > 0) text(p.stimMsg, x + pw / 2, y + ph + 11, 12, '#fca5a5', 700);
+  else text(vsAI ? (p === left ? 'Q choose  ·  R use' : 'CPU') : (p === left ? 'Q choose  ·  R use' : '. choose  ·  / use'),
+            x + pw / 2, y + ph + 11, 10, 'rgba(226,232,240,0.6)', 600);
+  ctx.shadowBlur = 0;
+}
+
+function dimOverlay(alpha = 0.72) {
+  ctx.fillStyle = `rgba(11,16,32,${alpha})`;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function optionBox(label, y, selected, accent, sub, box) {
+  const r = box || { x: W / 2 - 180, y: y - 28, w: 360, h: 56 };
+  const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+  ctx.fillStyle = selected ? 'rgba(30,41,59,0.92)' : 'rgba(15,23,42,0.78)';
+  ctx.strokeStyle = selected ? accent : 'rgba(148,163,184,0.3)';
+  ctx.lineWidth = 2;
+  roundRect(r.x, r.y, r.w, r.h, 12);
+  ctx.fill(); ctx.stroke();
+  if (sub) {
+    text(label, cx, cy - 9, r.w < 150 ? 14 : r.w < 300 ? 17 : 22, selected ? accent : COLORS.dim, selected ? 700 : 500);
+    text(sub, cx, cy + 13, 13, selected ? COLORS.text : 'rgba(148,163,184,0.7)', 500);
+  } else {
+    text(label, cx, cy, 24, selected ? COLORS.text : COLORS.dim, selected ? 700 : 500);
+  }
+}
+
+function drawTitle(y, size) {
+  const grad = ctx.createLinearGradient(W / 2 - 220, 0, W / 2 + 220, 0);
+  grad.addColorStop(0, COLORS.left); grad.addColorStop(1, COLORS.right);
+  ctx.shadowColor = 'rgba(244,114,182,0.5)'; ctx.shadowBlur = 30;
+  text(GAME_TITLE, W / 2, y, size, grad, 800);
+  ctx.shadowBlur = 0;
+}
+
+function drawSmallButton(id, box, label) {
+  const hov = mouseOver === id;
+  ctx.fillStyle = hov ? 'rgba(148,163,184,0.15)' : 'rgba(148,163,184,0.05)';
+  ctx.strokeStyle = hov ? COLORS.text : 'rgba(148,163,184,0.3)';
+  ctx.lineWidth = 2;
+  roundRect(box.x, box.y, box.w, box.h, 10);
+  ctx.fill(); ctx.stroke();
+  text(label, box.x + box.w / 2, box.y + box.h / 2, 16, hov ? COLORS.text : COLORS.dim, 600);
+}
+function drawBackButton() { drawSmallButton('back', backButton.box, '‹  Back'); }
+
+function drawMenu() {
+  dimOverlay(0.55);
+  drawTitle(110, 84);
+  text(`First to ${winScore()} wins`, W / 2, 172, 20, COLORS.text, 500);
+  optionBox('1 Player  vs  CPU', 240, menuIndex === 0, COLORS.left);
+  optionBox('2 Players', 305, menuIndex === 1, COLORS.left);
+  const b = buttons();
+  optionBox('Double Trouble', 0, menuIndex === 2, '#facc15', doubleTrouble ? 'On' : 'Off', b[2].box);
+  optionBox('Pitch', 0, menuIndex === 3, '#a78bfa', `‹ ${pitch().name} ›`, b[3].box);
+  optionBox('Spells', 0, menuIndex === 4, '#c084fc', spellsOn ? 'On' : 'Off', b[4].box);
+  optionBox('Stimulants', 0, menuIndex === 5, '#ef4444', stimsOn ? 'On' : 'Off', b[5].box);
+  optionBox('Spell Book', 455, menuIndex === 6, '#c084fc', 'Spells, mini-games, stimulants');
+  text('Click, or use the arrow keys and Enter', W / 2, 525, 16, COLORS.text, 500);
+  text('P pause  ·  M mute', W / 2, 550, 14, COLORS.dim, 500);
+}
+
+// Spell Book page 2: the mini-games, what sets them off, and what happens.
+const MINIGAME_INFO = [
+  {
+    name: 'Frostbite', color: '#7dd3fc', icon: (x, y) => { spellById('ice').icon(x - 12, y - 4, 44); drawMiniFlame(x + 16, y + 18); },
+    trigger: 'Someone casts Ice Wall while a wall is already up. (It costs no mana.)',
+    rules: 'Race to light a fire with a bow drill: alternate A / D (or ← / →) fast. The first fire melts the wall. The loser of the race burns out, and whoever cast the second wall loses a point.',
+  },
+  {
+    name: 'Bomb Barrage', color: '#ef4444', icon: (x, y) => { const b = spellById('bomb'); b.icon(x - 12, y + 6, 26); b.icon(x + 12, y + 2, 26); b.icon(x, y - 14, 26); },
+    trigger: 'Someone casts Bomb three times in a row (red pips count them).',
+    rules: `The third bomb backfires: ${BARRAGE.count} bombs fly at the caster, and only they can move. Dodge them, or edge them away! They lose at most one point.`,
+  },
+  {
+    name: 'Invisi-Roulette', color: '#c084fc', icon: (x, y) => { ctx.save(); ctx.translate(x, y); ctx.scale(0.8, 0.8); drawMiniWheel(0, 0); ctx.restore(); },
+    trigger: 'Both players have Invisi-Ball active at the same time.',
+    rules: 'A wheel of blue (left) and pink (right) pockets spins. Wherever the ball lands, that player\'s side becomes visible again.',
+  },
+  {
+    name: 'Shootout', color: '#facc15', icon: (x, y) => drawMiniDial(x, y),
+    trigger: `Someone casts Gun within ${SHOOTOUT.drawWindow}s of the other player firing theirs.`,
+    rules: 'Each player gets a dial with a spinning needle. Press E (left) or Enter (right) when your needle is in the green. Miss and your gun jams. First clean shot freezes the other paddle and wins a point.',
+  },
+  {
+    name: 'Wildfire', color: '#fb923c', icon: (x, y) => { drawMiniFlame(x - 12, y + 16); drawMiniFlame(x + 12, y + 16); drawMiniFlame(x, y + 4); },
+    trigger: 'Someone casts Fireball three times in a row (orange pips count them).',
+    rules: `Their own half burns for ${spellById('fire').halfTime}s. Any ball entering it catches fire. Return it with the edge of your paddle to put it out; hit it with the middle and you burn out.`,
+  },
+];
+function drawMiniDial(x, y) {
+  ctx.fillStyle = '#1c1208'; circle(x, y, 26); ctx.fill();
+  ctx.strokeStyle = '#4ade80'; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.arc(x, y, 20, -0.4, 0.4); ctx.stroke();
+  ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 3; line(x, y, x + Math.cos(-0.9) * 24, y + Math.sin(-0.9) * 24);
+  ctx.fillStyle = '#fde68a'; circle(x, y, 4); ctx.fill();
+}
+function drawMiniFlame(x, y) {
+  ctx.fillStyle = '#f97316';
+  ctx.beginPath(); ctx.moveTo(x - 8, y); ctx.quadraticCurveTo(x - 8, y - 10, x, y - 20); ctx.quadraticCurveTo(x + 8, y - 10, x + 8, y); ctx.fill();
+  ctx.fillStyle = '#fde047';
+  ctx.beginPath(); ctx.moveTo(x - 4, y); ctx.quadraticCurveTo(x - 4, y - 6, x, y - 11); ctx.quadraticCurveTo(x + 4, y - 6, x + 4, y); ctx.fill();
+}
+function drawMiniWheel(x, y) {
+  const n = 12, seg = Math.PI * 2 / n;
+  for (let i = 0; i < n; i++) {
+    ctx.fillStyle = i % 2 ? COLORS.right : COLORS.left;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.arc(x, y, 30, i * seg, (i + 1) * seg); ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = '#0f172a'; circle(x, y, 17); ctx.fill();
+  ctx.fillStyle = '#fbbf24'; circle(x, y, 5); ctx.fill();
+  ctx.fillStyle = '#fff'; circle(x + 22, y - 12, 4); ctx.fill();
+}
+function drawMinigameBook() {
+  text('Mini-games', W / 2, 44, 34, COLORS.text, 800);
+  MINIGAME_INFO.forEach((m, i) => {
+    const x = 36, y = 80 + i * 102, w = W - 72, h = 94;
+    ctx.fillStyle = 'rgba(15,23,42,0.9)';
+    roundRect(x, y, w, h, 12); ctx.fill();
+    ctx.strokeStyle = withAlpha(m.color, 0.55); ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = 'rgba(30,41,59,0.95)'; roundRect(x + 12, y + 11, 72, 72, 12); ctx.fill();
+    m.icon(x + 48, y + 47);
+    text(m.name.toUpperCase(), x + 102, y + 18, 17, m.color, 900, 'left');
+    wrapText(m.trigger, x + 102, y + 40, w - 120, 15, 13, COLORS.mana, 700);
+    wrapText(m.rules, x + 102, y + 60, w - 120, 15, 13, COLORS.text, 500);
+  });
+}
+
+// Spell Book page 3: stimulants.
+function drawStimBook() {
+  text('Stimulants', W / 2, 44, 34, COLORS.text, 800);
+  const cards = [
+    ...STIMULANTS.map(s => ({ ...s, icon: s.icon.bind(s),
+      stats: (s.price ? `Costs $${s.price} + ${s.points} point` : `Cost ${s.cost} Chem`)
+           + (s.inject ? `  ·  Dose ${s.dose}` : '') + (s.time ? `  ·  ${s.time}s per session` : '')
+           + (s.hidden ? '  ·  Addicts only' : '') })),
+    { name: 'The Cure', color: '#60a5fa', icon: drawCureIcon, stats: `Button  ·  Costs $${CURE.price}  ·  Research must find it first`,
+      desc: `Cures cancer and grows your paddle back. You earn $${PRIZE_MONEY} for every point you score, plus whatever you make dealing.` },
+    { name: 'Point Sacrifice', color: '#f87171', icon: drawSacrificeIcon, stats: 'Button  ·  Free  ·  Both players need a point',
+      desc: 'Carry your opponent to a cliff and throw them off it. You both lose a point. Works even with stimulants off.' },
+  ];
+  cards.forEach((s, i) => {
+    const x = 36, y = 76 + i * 64, w = 450, h = 60;
+    ctx.fillStyle = 'rgba(15,23,42,0.9)'; roundRect(x, y, w, h, 10); ctx.fill();
+    ctx.strokeStyle = withAlpha(s.color, 0.5); ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = 'rgba(30,41,59,0.95)'; roundRect(x + 8, y + 9, 42, 42, 9); ctx.fill();
+    s.icon(x + 29, y + 30, 34);
+    text(s.name.toUpperCase(), x + 60, y + 11, 13, s.color, 800, 'left');
+    text(s.stats, x + 60, y + 24, 10, '#86efac', 600, 'left');
+    wrapText(s.desc, x + 60, y + 37, w - 68, 11, 10, COLORS.text);
+  });
+
+  const x = 510, w = 414;
+  ctx.fillStyle = 'rgba(15,23,42,0.9)'; roundRect(x, 80, w, 486, 12); ctx.fill();
+  ctx.strokeStyle = withAlpha('#ef4444', 0.5); ctx.lineWidth = 2; ctx.stroke();
+  let y = 100;
+  text('HOW STIMULANTS WORK', x + 18, y, 14, '#f87171', 800, 'left'); y += 20;
+  const sp = CRACK.speeds.map(v => Math.round(v * 100) + '%');
+  const rules = [
+    `Separate from magic. Paid for with Chem (green bar): +${CHEM.regen}/s and +${CHEM.hitGain} per return.`,
+    `Each one raises your Dose (purple bar, drains ${CHEM.doseDecay}/s). Over ${CHEM.doseMax}: overdose, frozen for ${CHEM.odTime}s, buffs lost.`,
+    `You can't mix stimulants: one has to leave your system before you take a different one.`,
+    `Steroids: once per game, ${ROIDS.moves} returns. Pin again: ${ROIDS.cancerChance * 100}% cancer, ${100 - ROIDS.cancerChance * 100}% even bigger.`,
+    `Cancer: ${CHEM.cancerSpeed * 100}% speed, and the paddle loses ${CHEM.cancerShrink * 100}% of its size every point it goes untreated (down to ${CHEM.cancerMinSize * 100}%). The Cure ($) restores it once research (1 to 3 sessions) finds it.`,
+    `Crack wears off after every point. Each hit since the last point is +1, each crash so far is −1. Speed: −2 ${sp[1]}, −1 ${sp[2]}, 0 normal, +1 ${sp[4]}, +2 ${sp[5]}.`,
+    `So: one hit = fast. After the crash you need one hit to feel normal and two to be fast, and every crash makes it worse.`,
+    `Once addicted you can Sell Crack for cash: $${CRACK.sellBase} plus ${CRACK.pipBonus * 100}% per Flow pip. Rehab ($${CRACK.rehabPrice}, 1 point, ${CRACK.rehabTime}s stuck) ends the addiction.`,
+    `Spike the ball in your half. Once your opponent hits it, a yellow decoy splits off each time the real ball comes back (${SPIKE.splits} times, or until a point). Decoys earn and cost nothing.`,
+  ];
+  for (const r of rules) {
+    text('•', x + 18, y, 12, '#f87171', 800, 'left');
+    y = wrapText(r, x + 30, y, w - 46, 15, 12, COLORS.text) + 5;
+  }
+  y += 4;
+  text('CONTROLS', x + 18, y, 14, '#f87171', 800, 'left'); y += 20;
+  for (const r of ['1 player: Q choose, R use, C cure, X sacrifice, V court (or click the buttons).',
+                   "2 players: left the same. Right: . choose, / use, ; cure, ' sacrifice, L court."]) {
+    text('•', x + 18, y, 12, '#f87171', 800, 'left');
+    y = wrapText(r, x + 30, y, w - 46, 15, 12, COLORS.text) + 5;
+  }
+}
+
+// Spell Book page 4: money.
+function drawMoneyBook() {
+  text('Money', W / 2, 44, 34, COLORS.text, 800);
+  const dollar = (cx, cy, s) => text('$', cx, cy + s * 0.18, s * 0.9, '#4ade80', 900);
+  const cards = [
+    { name: 'Magic Show', color: '#a78bfa', icon: (cx, cy, s) => { ctx.fillStyle = '#a78bfa'; for (let i = 0; i < 5; i++) { const a = i * 1.2566 - Math.PI / 2; circle(cx + Math.cos(a) * s * 0.3, cy + Math.sin(a) * s * 0.3, s * 0.08); ctx.fill(); } dollar(cx, cy, s * 0.6); },
+      stats: `$${MAGIC_SHOW.base} + $${MAGIC_SHOW.perPip} per Flow pip`,
+      desc: 'Every Flow pip is a bigger crowd. Ice Wall, Invisi-Ball and Gun pay on casting; Bomb and Fireball only pay if they hit.' },
+    { name: 'Prize Money', color: '#4ade80', icon: dollar, stats: `$${PRIZE_MONEY} per point`,
+      desc: 'Every point you score pays out. Your cash is shown in the top corner.' },
+    { name: 'Court Hearing', color: '#fbbf24', icon: drawGavelIcon, stats: `Button  ·  Costs $${COURT.fee}  ·  ${COURT.base * 100}% to overturn`,
+      desc: "Challenge the point your opponent just scored. If the judge rules for you, they lose it." },
+    { name: 'Bribes', color: '#4ade80', icon: (cx, cy, s) => { ctx.fillStyle = '#166534'; roundRect(cx - s * 0.4, cy - s * 0.22, s * 0.8, s * 0.44, 3); ctx.fill(); dollar(cx, cy, s * 0.5); },
+      stats: `$${COURT.bribe} each  ·  ${COURT.perBribe * 100}% per bribe`,
+      desc: 'During a hearing both sides can slip the judge cash. The scales tip toward whoever has paid more.' },
+    { name: 'Blackjack', color: '#22c55e', icon: (cx, cy, s) => { ctx.save(); ctx.translate(cx - 6, cy); ctx.scale(s / 110, s / 110); drawCard({ r: 'A', s: '♠' }, -28, -40); ctx.restore(); },
+      stats: 'Pause menu  ·  Any time',
+      desc: `Bet your cash against ${'your opponent'}. Closest to 21 without going over wins the pot.` },
+  ];
+  cards.forEach((s, i) => {
+    const x = 36, y = 84 + i * 82, w = 450, h = 74;
+    ctx.fillStyle = 'rgba(15,23,42,0.9)'; roundRect(x, y, w, h, 10); ctx.fill();
+    ctx.strokeStyle = withAlpha(s.color, 0.5); ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = 'rgba(30,41,59,0.95)'; roundRect(x + 8, y + 12, 50, 50, 9); ctx.fill();
+    s.icon(x + 33, y + 37, 40);
+    text(s.name.toUpperCase(), x + 70, y + 14, 14, s.color, 800, 'left');
+    text(s.stats, x + 70, y + 30, 11, '#86efac', 600, 'left');
+    wrapText(s.desc, x + 70, y + 46, w - 80, 13, 11, COLORS.text);
+  });
+
+  const x = 510, w = 414;
+  ctx.fillStyle = 'rgba(15,23,42,0.9)'; roundRect(x, 80, w, 486, 12); ctx.fill();
+  ctx.strokeStyle = withAlpha('#4ade80', 0.5); ctx.lineWidth = 2; ctx.stroke();
+  let y = 100;
+  const section = (title, rows) => {
+    text(title, x + 18, y, 14, '#4ade80', 800, 'left'); y += 20;
+    for (const r of rows) { text('•', x + 18, y, 12, '#4ade80', 800, 'left'); y = wrapText(r, x + 30, y, w - 46, 15, 12, COLORS.text) + 5; }
+    y += 6;
+  };
+  section('COURT', [
+    `You can only challenge the most recent point, and only once. Click the gavel or press V (right player: L).`,
+    `The hearing lasts ${COURT.hearing}s. Bribe with E / Space (right player: Enter). Odds are ${COURT.base * 100}% plus ${COURT.perBribe * 100}% per bribe you're ahead, from 5% to 95%.`,
+    `The CPU takes your points to court too, and bribes harder on higher difficulties.`,
+  ]);
+  section('BLACKJACK', [
+    'Pause (P) and choose Blackjack. Both players stake the same amount, up to what the poorer player has.',
+    'Number cards count their value, J/Q/K count 10, Aces count 11 or 1. H to hit, S to stand.',
+    `The left player goes first. The CPU then plays like a dealer: it draws until it has ${BJ.cpuStand} or more.`,
+    'Go over 21 and you lose. Otherwise the higher total wins the pot. A tie returns the bets.',
+  ]);
+  section('SPENDING', [
+    `Cure $${CURE.price}  ·  Court $${COURT.fee}  ·  Bribes $${COURT.bribe}  ·  Rehab $${CRACK.rehabPrice}`,
+  ]);
+}
+
+function drawBook() {
+  dimOverlay(0.88);
+  drawBackButton();
+  drawSmallButton('page', buttons()[1].box, ['Mini-games  ›', 'Stimulants  ›', 'Money  ›', 'Spells & mana  ›'][bookPage]);
+  if (bookPage === 1) { drawMinigameBook(); return; }
+  if (bookPage === 2) { drawStimBook(); return; }
+  if (bookPage === 3) { drawMoneyBook(); return; }
+  text('Spell Book', W / 2, 44, 34, COLORS.text, 800);
+
+  // Spells (left column)
+  SPELLS.forEach((s, i) => {
+    const x = 36, y = 86 + i * 92, w = 450, h = 84;
+    ctx.fillStyle = 'rgba(15,23,42,0.9)';
+    roundRect(x, y, w, h, 12); ctx.fill();
+    ctx.strokeStyle = withAlpha(s.color, 0.5); ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = 'rgba(30,41,59,0.95)'; roundRect(x + 12, y + 14, 52, 52, 10); ctx.fill();
+    s.icon(x + 38, y + 40, 44);
+    text(s.name.toUpperCase(), x + 78, y + 18, 16, s.color, 800, 'left');
+    const stats = `Cost ${s.cost}  ·  Cooldown ${s.cooldown}s` + (s.duration ? `  ·  Lasts ${s.duration}s` : '') + (s.stat ? `  ·  ${s.stat}` : '');
+    text(stats, x + 78, y + 37, 12, COLORS.mana, 600, 'left');
+    wrapText(s.desc, x + 78, y + 55, w - 92, 15, 12, COLORS.text);
+  });
+
+  // Mana rules (right column)
+  const x = 510, w = 414;
+  ctx.fillStyle = 'rgba(15,23,42,0.9)';
+  roundRect(x, 86, w, 392, 12); ctx.fill();
+  ctx.strokeStyle = withAlpha(COLORS.mana, 0.5); ctx.lineWidth = 2; ctx.stroke();
+  let y = 108;
+  text('HOW MANA WORKS', x + 18, y, 15, COLORS.mana, 800, 'left'); y += 24;
+  const rules = [
+    `Your mana bar holds ${MANA.max}. You start each match with ${MANA.start}.`,
+    `It refills by ${MANA.regen} a second, plus up to ${MANA.comebackMax} more a second while you're behind on points.`,
+    `Every return earns ${MANA.hitGain}. Hitting with the edge of your paddle earns ${MANA.edgeBonus} more.`,
+    `Flow: each return in a row lights a pip (up to ${MANA.flowMax}). Each pip makes returns worth ${MANA.flowBonus * 100}% more. Conceding a point resets it.`,
+    `Scoring a point earns ${MANA.pointGain}.`,
+    `Casting builds Heat (the orange bar). Heat makes every spell cost more until it cools down.`,
+    `Heat reaches ${MANA.burnoutAt}: Burnout. No casting and no refill for ${MANA.burnoutTime} seconds.`,
+    `Each spell also has its own cooldown.`,
+  ];
+  for (const r of rules) {
+    text('•', x + 20, y, 13, COLORS.mana, 800, 'left');
+    y = wrapText(r, x + 34, y, w - 52, 17, 13, COLORS.text) + 6;
+  }
+  y += 8;
+  text('CONTROLS', x + 18, y, 15, COLORS.mana, 800, 'left'); y += 24;
+  for (const r of [
+    '1 player: A/D or ←/→ to choose a spell, E, Space or Enter to cast.',
+    '2 players: left uses A/D and E. Right uses ←/→ and Enter.',
+  ]) {
+    text('•', x + 20, y, 13, COLORS.mana, 800, 'left');
+    y = wrapText(r, x + 34, y, w - 52, 17, 13, COLORS.text) + 6;
+  }
+}
+
+function drawDifficulty() {
+  dimOverlay();
+  drawTitle(90, 56);
+  text('Choose difficulty', W / 2, 148, 22, COLORS.text, 600);
+  DIFFICULTIES.forEach((d, i) => optionBox(d.name, 210 + i * 72, i === diffIndex, d.color, d.blurb));
+  text('Click, or ↑/↓ and Enter  ·  Esc to go back', W / 2, 530, 16, COLORS.dim, 500);
+  drawBackButton();
+}
+
+function drawPaused() {
+  dimOverlay(0.6);
+  text('Paused', W / 2, H / 2 - 100, 56, COLORS.text, 800);
+  optionBox('Resume', H / 2 - 20, selIndex === 0, COLORS.left);
+  optionBox('Blackjack', H / 2 + 52, selIndex === 1, '#4ade80', `Gamble your cash against ${vsAI ? 'the CPU' : 'each other'}`);
+  optionBox('Quit to menu', H / 2 + 124, selIndex === 2, COLORS.left);
+}
+
+// ---------------- BLACKJACK ----------------
+// From the pause menu. Players bet their match cash against each other. The left player plays
+// their hand first; then the right player (the CPU plays it like a dealer: hits below 17).
+// Closest to 21 without going over takes the pot; ties push.
+const BJ = { bets: [10, 25, 50, 100, 'ALL'], cpuStand: 17, cpuDelay: 0.7 };
+let bj = null;
+function bjDeck() {
+  const d = [];
+  for (const s of ['♠', '♥', '♦', '♣']) for (const r of ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K']) d.push({ r, s });
+  for (let i = d.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [d[i], d[j]] = [d[j], d[i]]; }
+  return d;
+}
+function bjTotal(hand) {
+  let t = 0, aces = 0;
+  for (const c of hand) { if (c.r === 'A') { aces++; t += 11; } else t += 'JQK'.includes(c.r) ? 10 : Number(c.r); }
+  while (t > 21 && aces) { t -= 10; aces--; }
+  return t;
+}
+const bjMax = () => Math.min(left.cash, right.cash);
+function bjBet() { const b = BJ.bets[bj.betIndex]; return b === 'ALL' ? bjMax() : Math.min(b, bjMax()); }
+function openBlackjack() {
+  bj = { phase: 'bet', betIndex: 0, deck: [], hands: new Map([[left, []], [right, []]]), bet: 0, result: '', clock: 0 };
+  mode = 'blackjack'; selIndex = 0; tick();
+}
+function bjDraw(p) { if (bj.deck.length < 10) bj.deck = bjDeck(); bj.hands.get(p).push(bj.deck.pop()); tone(900, 0.03, 'triangle', 0.04); }
+function bjDeal() {
+  if (bjMax() <= 0) { bj.result = `${left.cash <= 0 ? playerName(left) : playerName(right)} ${vsAI && left.cash <= 0 ? 'have' : 'has'} no cash to bet`; tone(140, 0.12, 'square', 0.04); return; }
+  bj.bet = bjBet(); bj.result = '';
+  bj.hands = new Map([[left, []], [right, []]]);
+  for (let i = 0; i < 2; i++) { bjDraw(left); bjDraw(right); }
+  bj.phase = 'left';
+  if (bjTotal(bj.hands.get(left)) === 21) bjStand();
+}
+function bjHit() {
+  if (bj.phase !== 'left' && !(bj.phase === 'right' && !vsAI)) return;
+  const p = bj.phase === 'left' ? left : right;
+  bjDraw(p);
+  const t = bjTotal(bj.hands.get(p));
+  if (t > 21) bjSettle(); else if (t === 21) bjStand();
+}
+function bjStand() {
+  if (bj.phase === 'left') {
+    bj.phase = 'right'; bj.clock = BJ.cpuDelay;
+    if (bjTotal(bj.hands.get(right)) === 21) bjSettle();
+  } else if (bj.phase === 'right') bjSettle();
+}
+function bjSettle() {
+  const lt = bjTotal(bj.hands.get(left)), rt = bjTotal(bj.hands.get(right));
+  let win = null;
+  if (lt > 21) win = right;
+  else if (rt > 21) win = left;
+  else if (lt !== rt) win = lt > rt ? left : right;
+  if (win) {
+    const lose = opp(win), amt = Math.min(bj.bet, lose.cash);
+    lose.cash -= amt; win.cash += amt;
+    const bust = (win === left ? rt : lt) > 21 ? `${playerName(lose)} bust${vsAI && lose === left ? '' : 's'}! ` : '';
+    bj.result = `${bust}${playerName(win)} win${vsAI && win === left ? '' : 's'} $${amt}`;
+    bj.winner = win;
+    (win === left || !vsAI ? [523, 659, 784] : [300, 220]).forEach((f, i) => tone(f, 0.14, 'square', 0.04, i * 0.1));
+  } else { bj.result = 'Push: bets returned'; bj.winner = null; tone(440, 0.12, 'triangle', 0.04); }
+  bj.phase = 'done';
+}
+function updateBlackjack(dt) {
+  if (!bj || bj.phase !== 'right' || !vsAI) return;
+  if ((bj.clock -= dt) > 0) return;
+  bj.clock = BJ.cpuDelay;
+  const t = bjTotal(bj.hands.get(right));
+  if (t < BJ.cpuStand && t < 21) { bjDraw(right); if (bjTotal(bj.hands.get(right)) > 21) bjSettle(); }
+  else bjSettle();
+}
+function bjKey(k) {
+  if (k === 'Escape' || k === 'p') { mode = 'paused'; selIndex = 1; tick(); return; }
+  if (bj.phase === 'bet') {
+    if (k === 'ArrowLeft' || k === 'a') { bj.betIndex = (bj.betIndex + BJ.bets.length - 1) % BJ.bets.length; tick(); }
+    else if (k === 'ArrowRight' || k === 'd') { bj.betIndex = (bj.betIndex + 1) % BJ.bets.length; tick(); }
+    else if (k === 'Enter' || k === ' ') bjDeal();
+  } else if (bj.phase === 'left' || bj.phase === 'right') {
+    if (k === 'h') bjHit(); else if (k === 's') bjStand();
+  } else if (bj.phase === 'done' && (k === 'Enter' || k === ' ')) { bj.phase = 'bet'; tick(); }
+}
+function blackjackButtons() {
+  const list = [{ id: 'bjBack', box: { x: 24, y: 24, w: 150, h: 40 }, hover: () => {}, click: () => { mode = 'paused'; selIndex = 1; } }];
+  if (!bj) return list;
+  if (bj.phase === 'bet') {
+    BJ.bets.forEach((b, i) => list.push({ id: 'chip' + i, box: { x: W / 2 - 200 + i * 80 - 30, y: 300, w: 60, h: 60 }, hover: () => {}, click: () => { bj.betIndex = i; tick(); } }));
+    list.push({ id: 'deal', box: { x: W / 2 - 80, y: 390, w: 160, h: 48 }, hover: () => {}, click: bjDeal });
+  } else if (bj.phase === 'left' || (bj.phase === 'right' && !vsAI)) {
+    list.push({ id: 'hit', box: { x: W / 2 - 170, y: 520, w: 160, h: 48 }, hover: () => {}, click: bjHit });
+    list.push({ id: 'stand', box: { x: W / 2 + 10, y: 520, w: 160, h: 48 }, hover: () => {}, click: bjStand });
+  } else if (bj.phase === 'done') {
+    list.push({ id: 'again', box: { x: W / 2 - 80, y: 520, w: 160, h: 48 }, hover: () => {}, click: () => { bj.phase = 'bet'; tick(); } });
+  }
+  return list;
+}
+function drawCard(c, x, y, hidden) {
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; roundRect(x + 3, y + 4, 56, 80, 7); ctx.fill();
+  if (hidden) {
+    ctx.fillStyle = '#7f1d1d'; roundRect(x, y, 56, 80, 7); ctx.fill();
+    ctx.strokeStyle = '#fca5a5'; ctx.lineWidth = 2; roundRect(x + 5, y + 5, 46, 70, 5); ctx.stroke();
+    ctx.strokeStyle = 'rgba(252,165,165,0.4)'; ctx.lineWidth = 1;
+    for (let i = 0; i < 8; i++) line(x + 8 + i * 6, y + 8, x + 48 - i * 6, y + 72);
+    return;
+  }
+  ctx.fillStyle = '#f8fafc'; roundRect(x, y, 56, 80, 7); ctx.fill();
+  const col = c.s === '♥' || c.s === '♦' ? '#dc2626' : '#111827';
+  text(c.r, x + 6, y + 16, 15, col, 900, 'left');
+  text(c.s, x + 6, y + 32, 13, col, 700, 'left');
+  text(c.s, x + 28, y + 50, 30, col, 700);
+}
+function bjButton(id, box, label, color = '#fde047') {
+  const hov = mouseOver === id;
+  ctx.fillStyle = hov ? '#334155' : '#0f172a'; roundRect(box.x, box.y, box.w, box.h, 10); ctx.fill();
+  ctx.strokeStyle = color; ctx.lineWidth = hov ? 3 : 2; ctx.stroke();
+  text(label, box.x + box.w / 2, box.y + box.h / 2 + 5, 16, color, 800);
+}
+function drawBlackjack() {
+  dimOverlay(0.92);
+  // Felt table
+  ctx.fillStyle = '#14532d'; roundRect(60, 80, W - 120, H - 110, 40); ctx.fill();
+  ctx.strokeStyle = '#78350f'; ctx.lineWidth = 14; roundRect(60, 80, W - 120, H - 110, 40); ctx.stroke();
+  ctx.strokeStyle = 'rgba(253,230,138,0.25)'; ctx.lineWidth = 2; roundRect(84, 104, W - 168, H - 158, 28); ctx.stroke();
+  text('BLACKJACK', W / 2, 52, 34, '#4ade80', 900);
+  text(`${playerName(left)}: $${left.cash}    ·    ${playerName(right)}: $${right.cash}`, W / 2, 132, 15, '#fde68a', 800);
+  drawSmallButton('bjBack', blackjackButtons()[0].box, '‹  Back to pause');
+  if (bj.phase === 'bet') {
+    text('Place your bet', W / 2, 220, 26, COLORS.text, 800);
+    text(`Both players stake the same amount (max $${bjMax()}). Winner takes the pot.`, W / 2, 252, 14, '#bbf7d0', 600);
+    BJ.bets.forEach((b, i) => {
+      const cx = W / 2 - 200 + i * 80, cy = 330, on = i === bj.betIndex, ok = b === 'ALL' ? bjMax() > 0 : bjMax() >= b;
+      ctx.globalAlpha = ok ? 1 : 0.35;
+      ctx.fillStyle = ['#e2e8f0', '#ef4444', '#22c55e', '#111827', '#a855f7'][i]; circle(cx, cy, 28); ctx.fill();
+      ctx.setLineDash([7, 6]); ctx.strokeStyle = '#fff'; ctx.lineWidth = 4; circle(cx, cy, 23); ctx.stroke(); ctx.setLineDash([]);
+      if (on) { ctx.strokeStyle = '#fde047'; ctx.lineWidth = 3; circle(cx, cy, 33); ctx.stroke(); }
+      text(b === 'ALL' ? 'ALL' : '$' + b, cx, cy + 5, 14, i === 0 ? '#111' : '#fff', 900);
+      ctx.globalAlpha = 1;
+    });
+    bjButton('deal', { x: W / 2 - 80, y: 390, w: 160, h: 48 }, `Deal  ($${bjBet()})`);
+    text('←/→ choose bet  ·  Enter deal  ·  Esc back', W / 2, 480, 13, '#bbf7d0', 600);
+    if (bj.result) text(bj.result, W / 2, 510, 16, '#fca5a5', 800);
+    return;
+  }
+  text(`Pot: $${bj.bet * 2}`, W / 2, 162, 16, '#fde68a', 800);
+  for (const p of [left, right]) {
+    const hand = bj.hands.get(p), y = p === left ? 330 : 190;
+    const hideHole = p === right && bj.phase === 'left';
+    const x0 = W / 2 - (hand.length * 64) / 2;
+    hand.forEach((c, i) => drawCard(c, x0 + i * 64, y, hideHole && i === 1));
+    const t = bjTotal(hand), turn = (bj.phase === 'left' && p === left) || (bj.phase === 'right' && p === right);
+    const label = `${playerName(p)}  ${hideHole ? '' : '· ' + t + (t > 21 ? ' BUST' : t === 21 && hand.length === 2 ? ' BLACKJACK' : '')}`;
+    text(label, 110, y + 46, 16, turn ? '#fde047' : p.color, 900, 'left');
+    if (turn) text(vsAI && p === right ? 'thinking…' : 'your turn', 110, y + 66, 12, '#fde047', 700, 'left');
+  }
+  if (bj.phase === 'left' || (bj.phase === 'right' && !vsAI)) {
+    const bs = blackjackButtons();
+    bjButton('hit', bs[1].box, 'Hit  (H)', '#4ade80');
+    bjButton('stand', bs[2].box, 'Stand  (S)', '#f87171');
+  } else if (bj.phase === 'done') {
+    ctx.shadowColor = '#000'; ctx.shadowBlur = 10;
+    text(bj.result, W / 2, 470, 28, bj.winner ? bj.winner.color : '#e2e8f0', 900);
+    ctx.shadowBlur = 0;
+    bjButton('again', { x: W / 2 - 80, y: 520, w: 160, h: 48 }, 'Play again (Enter)');
+  }
+}
+
+function drawFlipMessage() {
+  const p = 1 - flipTimer / FLIP_TIME;
+  ctx.globalAlpha = Math.min(1, p * 4);
+  ctx.shadowColor = COLORS.right; ctx.shadowBlur = 24;
+  text(flipMsg, W / 2, H / 2 + 120, 28, COLORS.right, 800);
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
+}
+
+function drawOver() {
+  dimOverlay(0.6);
+  const name = vsAI ? (winner === left ? 'You win!' : 'CPU wins') : (winner === left ? 'Left player wins!' : 'Right player wins!');
+  ctx.shadowColor = winner.color; ctx.shadowBlur = 30;
+  text(name, W / 2, H / 2 - 120, 64, winner.color, 800);
+  ctx.shadowBlur = 0;
+  text(`${left.score}  –  ${right.score}`, W / 2, H / 2 - 60, 28, COLORS.text, 600);
+  if (vsAI && diff().flip) text('Impossible means impossible.', W / 2, H / 2 - 22, 18, diff().color, 600);
+  optionBox('Play again', H / 2 + 70, selIndex === 0, COLORS.left);
+  optionBox('Main menu', H / 2 + 142, selIndex === 1, COLORS.left);
+}
+
+function draw() {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  const inMatch = mode === 'play' || mode === 'paused' || mode === 'flip' || mode === 'minigame' || mode === 'blackjack';
+
+  ctx.save();
+  if (shake > 0) {
+    const m = shake * 18;
+    ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+  }
+  if (mode === 'flip') {
+    // Spin the whole pitch around its vertical axis like a flipping card.
+    const p = 1 - flipTimer / FLIP_TIME;
+    const ease = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+    ctx.translate(W / 2, 0);
+    ctx.scale(Math.cos(ease * Math.PI * 2), 1);
+    ctx.translate(-W / 2, 0);
+  }
+
+  pitch().draw();
+  if (inMatch && spellsOn) for (const s of SPELLS) if (s.drawBelow) s.drawBelow();
+
+  // Scores
+  if (inMatch || mode === 'over') {
+    ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 10;
+    text(String(left.score), W / 2 - 100, 70, 72, COLORS.left, 800);
+    text(String(right.score), W / 2 + 100, 70, 72, COLORS.right, 800);
+    ctx.shadowBlur = 0;
+  }
+  if (inMatch && spellsOn) { drawSpellHud(left); drawSpellHud(right); }
+  if (inMatch && stimsOn) { drawStimHud(left); drawStimHud(right); }
+  if (inMatch) { drawActionButtons(left); drawActionButtons(right); }
+
+  drawPaddle(left);
+  drawPaddle(right);
+  if (inMatch) balls.forEach(drawBall);
+  if (inMatch && stimsOn) drawTrips();
+  if (inMatch && spellsOn) for (const s of SPELLS) if (s.drawAbove) s.drawAbove();
+  if (minigame && (mode === 'minigame' || mode === 'paused' || mode === 'flip' || mode === 'blackjack')) minigame.draw();
+
+  for (const q of particles) {
+    ctx.globalAlpha = Math.max(0, q.life / q.max);
+    ctx.fillStyle = q.color;
+    ctx.fillRect(q.x - 2, q.y - 2, 4, 4);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 8;
+  for (const q of popups) {
+    ctx.globalAlpha = Math.min(1, q.life / q.max * 2);
+    text(q.str, q.x, q.y, q.size, q.color, 800);
+  }
+  ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+
+  if (flash > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${flash * 0.08})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  if (mode === 'play' || mode === 'flip') {
+    const label = [vsAI ? diff().name : '2 Players', doubleTrouble ? 'Double Trouble' : null].filter(Boolean).join('  ·  ');
+    ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6;
+    text(label, W / 2, 18, 13, vsAI ? diff().color : COLORS.text, 700);
+    const hint = spellsOn ? 'P pause  ·  M mute'
+               : vsAI ? 'W/S or ↑/↓ to move  ·  P pause  ·  M mute'
+                      : 'Left: W/S  ·  Right: ↑/↓  ·  P pause  ·  M mute';
+    text(hint, W / 2, H - 18, 13, 'rgba(226,232,240,0.7)', 500);
+    ctx.shadowBlur = 0;
+  }
+  if (mode === 'flip') drawFlipMessage();
+  else if (mode === 'menu') drawMenu();
+  else if (mode === 'difficulty') drawDifficulty();
+  else if (mode === 'book') drawBook();
+  else if (mode === 'paused') drawPaused();
+  else if (mode === 'blackjack') drawBlackjack();
+  else if (mode === 'over') drawOver();
+  if (muted) text('muted', W - 16, 18, 12, COLORS.dim, 500, 'right');
+}
+
+// ---------- Main loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
