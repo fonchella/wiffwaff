@@ -333,7 +333,7 @@ const TRACKS = {
 };
 function musicTrackFor() {
   if (mode === 'minigame' || mode === 'blackjack') return 'tense';
-  if (mode === 'fishing') return 'calm';
+  if (mode === 'fishing' || mode === 'zen') return 'calm';
   return 'game';
 }
 function updateMusic() {
@@ -441,6 +441,22 @@ function popup(str, x, y, color, size = 22) {
 //                          'free' (no mana spent) or 'paid' (mana spent, spell not cast)
 //   badge(p)    optional   { filled, total, color }: pips shown under the spell's slot
 // =====================================================================
+// The Ice Wall down the centre line (the spell, and Zen mode's permanent wall).
+function drawIceWall(alpha, hw) {
+  ctx.globalAlpha = alpha;
+  const g = ctx.createLinearGradient(W / 2 - hw, 0, W / 2 + hw, 0);
+  g.addColorStop(0, 'rgba(186,230,253,0.6)'); g.addColorStop(0.5, 'rgba(240,249,255,0.95)'); g.addColorStop(1, 'rgba(186,230,253,0.6)');
+  ctx.shadowColor = '#7dd3fc'; ctx.shadowBlur = 25;
+  ctx.fillStyle = g; ctx.fillRect(W / 2 - hw, 0, hw * 2, H);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = 'rgba(224,242,254,0.85)';
+  for (let y = 14; y < H; y += 28) {           // ice crystals along both faces
+    const s1 = 5 + (Math.sin(y * 12.9) * 0.5 + 0.5) * 9, s2 = 5 + (Math.sin(y * 7.3) * 0.5 + 0.5) * 9;
+    ctx.beginPath(); ctx.moveTo(W / 2 - hw, y - 6); ctx.lineTo(W / 2 - hw - s1, y); ctx.lineTo(W / 2 - hw, y + 6); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(W / 2 + hw, y + 8); ctx.lineTo(W / 2 + hw + s2, y + 14); ctx.lineTo(W / 2 + hw, y + 20); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
 const SPELLS = [
   // ---------------- ICE WALL ----------------
   {
@@ -496,20 +512,8 @@ const SPELLS = [
     },
     drawBelow() {
       if (!this.wall) return;
-      const t = this.wall.timer, hw = this.halfWidth;
-      ctx.globalAlpha = t < 1 ? (Math.floor(t * 8) % 2 ? 0.45 : 1) : Math.min(1, (this.duration - t) * 6);
-      const g = ctx.createLinearGradient(W / 2 - hw, 0, W / 2 + hw, 0);
-      g.addColorStop(0, 'rgba(186,230,253,0.6)'); g.addColorStop(0.5, 'rgba(240,249,255,0.95)'); g.addColorStop(1, 'rgba(186,230,253,0.6)');
-      ctx.shadowColor = '#7dd3fc'; ctx.shadowBlur = 25;
-      ctx.fillStyle = g; ctx.fillRect(W / 2 - hw, 0, hw * 2, H);
-      ctx.shadowBlur = 0;
-      ctx.fillStyle = 'rgba(224,242,254,0.85)';
-      for (let y = 14; y < H; y += 28) {           // ice crystals along both faces
-        const s1 = 5 + (Math.sin(y * 12.9) * 0.5 + 0.5) * 9, s2 = 5 + (Math.sin(y * 7.3) * 0.5 + 0.5) * 9;
-        ctx.beginPath(); ctx.moveTo(W / 2 - hw, y - 6); ctx.lineTo(W / 2 - hw - s1, y); ctx.lineTo(W / 2 - hw, y + 6); ctx.fill();
-        ctx.beginPath(); ctx.moveTo(W / 2 + hw, y + 8); ctx.lineTo(W / 2 + hw + s2, y + 14); ctx.lineTo(W / 2 + hw, y + 20); ctx.fill();
-      }
-      ctx.globalAlpha = 1;
+      const t = this.wall.timer;
+      drawIceWall(t < 1 ? (Math.floor(t * 8) % 2 ? 0.45 : 1) : Math.min(1, (this.duration - t) * 6), this.halfWidth);
     },
     icon(cx, cy, s) {
       ctx.strokeStyle = '#bae6fd'; ctx.lineWidth = 2; ctx.lineCap = 'round';
@@ -1612,7 +1616,7 @@ function onKey(key) {
   if (k === 'n') { toggleMusic(); return; }
 
   if (mode === 'menu') {
-    const n = 10;
+    const n = 12;
     if (isUp)   { menuIndex = (menuIndex + n - 1) % n; tick(); }
     else if (isDown) { menuIndex = (menuIndex + 1) % n; tick(); }
     else if ((isLeft || isRight) && menuIndex === 6) toggleJunk();
@@ -1643,6 +1647,8 @@ function onKey(key) {
     bjKey(k);
   } else if (mode === 'fishing') {
     tripKey(k);
+  } else if (mode === 'zen') {
+    zenKey(k, isUp, isDown);
   } else if (mode === 'over' || mode === 'paused') {
     if (isUp || isDown) { const n = buttons().length; selIndex = (selIndex + (isUp ? n - 1 : 1)) % n; tick(); }
     else if (k === 'Enter') buttons()[selIndex].click();
@@ -1727,9 +1733,12 @@ function buttons() {
       { id: 'stims',  box: { x: W / 2 + 4,   y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 5; }, click: toggleStims },
       { id: 'junk',   box: { x: W / 2 + 124, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 6; }, click: toggleJunk },
       { id: 'hints',  box: { x: W / 2 + 244, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 7; }, click: toggleHints },
-      { id: 'book',   box: { x: W / 2 - 180, y: 427, w: 176, h: 56 }, hover: () => { menuIndex = 8; }, click: openBook },
-      { id: 'tut',    box: { x: W / 2 + 4, y: 427, w: 176, h: 56 }, hover: () => { menuIndex = 9; }, click: startTutorial },
+      { id: 'book',   box: { x: W / 2 - 356, y: 427, w: 172, h: 56 }, hover: () => { menuIndex = 8; }, click: openBook },
+      { id: 'tut',    box: { x: W / 2 - 176, y: 427, w: 172, h: 56 }, hover: () => { menuIndex = 9; }, click: startTutorial },
+      { id: 'zen',    box: { x: W / 2 + 4,   y: 427, w: 172, h: 56 }, hover: () => { menuIndex = 10; }, click: startZen },
+      { id: 'fishon', box: { x: W / 2 + 184, y: 427, w: 172, h: 56 }, hover: () => { menuIndex = 11; }, click: openJustFishing },
     ];
+    case 'zen': return zenButtons();
     case 'play': return [...tutButtons(), ...actionButtons(), ...junkButtons()];
     case 'difficulty': return [
       ...DIFFICULTIES.map((d, i) => ({ id: 'd' + i, cy: 210 + i * 72, hover: () => { diffIndex = i; }, click: () => { diffIndex = i; startMatch(); } })),
@@ -1863,7 +1872,7 @@ canvas.addEventListener('touchstart', e => {
     if (hudTap(pt.x, pt.y)) continue;
     if (mode === 'fishing') { tripPointer(t.identifier, pt.x); continue; }
     if (mode === 'minigame') minigameTap(touchOwner(pt.x));
-    if (mode === 'play' || mode === 'minigame') touchTargets.set(t.identifier, { p: touchOwner(pt.x), y: pt.y });
+    if (mode === 'play' || mode === 'minigame' || (mode === 'zen' && !zen.paused && !zen.over)) touchTargets.set(t.identifier, { p: touchOwner(pt.x), y: pt.y });
   }
 }, { passive: false });
 canvas.addEventListener('touchmove', e => {
@@ -1878,8 +1887,8 @@ canvas.addEventListener('touchend', endTouch, { passive: false });
 canvas.addEventListener('touchcancel', endTouch, { passive: false });
 // A pause button for touch screens (and mice), between the scores.
 const PAUSE_BOX = { x: W / 2 - 22, y: 92, w: 44, h: 36 };
-function drawPauseButton() {
-  const b = PAUSE_BOX, hov = mouseOver === 'pause';
+function drawPauseButton(b = PAUSE_BOX) {
+  const hov = mouseOver === 'pause';
   ctx.fillStyle = hov ? 'rgba(51,65,85,0.9)' : 'rgba(15,23,42,0.7)'; roundRect(b.x, b.y, b.w, b.h, 9); ctx.fill();
   ctx.strokeStyle = hov ? COLORS.text : 'rgba(148,163,184,0.45)'; ctx.lineWidth = 1.5; ctx.stroke();
   ctx.fillStyle = COLORS.text; ctx.fillRect(b.x + 15, b.y + 10, 5, 16); ctx.fillRect(b.x + 24, b.y + 10, 5, 16);
@@ -2185,6 +2194,7 @@ function update(dt) {
   }
   if (mode === 'blackjack') { updateBlackjack(dt); return; }
   if (mode === 'fishing') { updateFishTrip(dt); return; }
+  if (mode === 'zen') { updateZen(dt); return; }
   if (mode === 'minigame') { minigame.update(dt); return; }
   if (mode !== 'play') return;
 
@@ -3639,6 +3649,8 @@ function drawMenu() {
   optionBox('Control Hints', 0, menuIndex === 7, '#38bdf8', hintsOn ? 'On' : 'Off', b[7].box);
   optionBox('Spell Book', 455, menuIndex === 8, '#c084fc', 'Every rule and key', b[8].box);
   optionBox('Tutorial', 455, menuIndex === 9, '#38bdf8', 'Learn it step by step', b[9].box);
+  optionBox('Zen Mode', 455, menuIndex === 10, '#7dd3fc', 'Squash on the ice', b[10].box);
+  optionBox('Just Fishing', 455, menuIndex === 11, '#2dd4bf', 'No clock, just the lake', b[11].box);
   if (hintsOn) {
     text(touchMode ? 'Tap to choose' : 'Click, or use the arrow keys and Enter', W / 2, 525, 16, COLORS.text, 500);
     if (!touchMode) text('In a match: Esc pause  ·  M mute  ·  N music  ·  every key is in the Spell Book', W / 2, 550, 14, COLORS.dim, 500);
@@ -4395,6 +4407,7 @@ const TRIP = {
 const PATIENCE = { max: 100, trip: 10, drain: 1, catch: 5, boot: 3, lost: 8, early: 3, perPoint: 5 };
 let forfeitMsg = null;         // why the match ended early, for the end screen
 function losePatience(p, n, label) {
+  if (fishTrip && fishTrip.relax) return;               // Just Fishing has no patience bar
   p.patience = Math.max(tut ? 1 : 0, p.patience - n);    // nobody forfeits the tutorial
   if (label && fishTrip) { const A = fishTrip.anglers.get(p); A.patienceMsg = `−${n} patience`; A.patienceT = 1.4; }
   if (p.patience <= 0 && mode !== 'over') forfeit(p);
@@ -4431,18 +4444,32 @@ function openTrip() {
   lastTripAt = pointsPlayed();
   // The trip costs both players patience up front (and can be the last straw)
   for (const p of [left, right]) { losePatience(p, PATIENCE.trip); if (mode === 'over') return; }
-  const angler = p => ({ p, state: 'ready', t: 0, power: 0, pdir: 1, catches: [], earned: 0, msg: '', msgT: 0, card: null, splash: 0, ai: rnd(0.5, 1.2) });
+  fishTrip = { t: TRIP.time, over: false, anglers: new Map([[left, newAngler(left)], [right, newAngler(right)]]), school: newSchool() };
+  tripHeld.clear();
+  mode = 'fishing'; selIndex = 0;
+  [392, 523, 659].forEach((f, i) => tone(f, 0.1, 'triangle', 0.04, i * 0.08));
+}
+const newAngler = p => ({ p, state: 'ready', t: 0, power: 0, pdir: 1, catches: [], earned: 0, msg: '', msgT: 0, card: null, splash: 0, ai: rnd(0.5, 1.2) });
+function newSchool() {
   const school = [];
   for (let i = 0; i < 12; i++) {
     const x = rnd(140, W - 140);
     school.push({ f: FISH[1 + Math.floor(Math.random() * (FISH.length - 1))], x, y: rnd(TRIP.water + 30, bedY(x) - 20), vx: rnd(14, 40) * (Math.random() < 0.5 ? -1 : 1), s: rnd(26, 60) });
   }
-  fishTrip = { t: TRIP.time, over: false, anglers: new Map([[left, angler(left)], [right, angler(right)]]), school };
+  return school;
+}
+// Just Fishing (main menu): one angler, no clock, no patience, no match. Just the lake.
+function openJustFishing() {
+  vsAI = true; menuIndex = 11;
+  fishTrip = { t: Infinity, over: false, relax: true, anglers: new Map([[left, newAngler(left)]]), school: newSchool() };
   tripHeld.clear();
   mode = 'fishing'; selIndex = 0;
-  [392, 523, 659].forEach((f, i) => tone(f, 0.1, 'triangle', 0.04, i * 0.08));
+  [392, 523, 659].forEach((f, i) => tone(f, 0.12, 'triangle', 0.035, i * 0.1));
 }
-function leaveTrip() { fishTrip = null; tripHeld.clear(); mode = 'paused'; selIndex = 0; tick(); }
+function leaveTrip() {
+  const relax = fishTrip && fishTrip.relax;
+  fishTrip = null; tripHeld.clear(); mode = relax ? 'menu' : 'paused'; selIndex = 0; tick();
+}
 function tripSay(A, msg, color) { A.msg = msg; A.msgColor = color; A.msgT = 1.6; }
 const tripHolding = A => vsAI && A.p === right ? !!A.aiHold : holding(A.p, 'act') || [...tripHeld.values()].includes(A.p);
 // The action key / a tap: start the meter, cast, or strike.
@@ -4540,7 +4567,8 @@ function updateAngler(A, dt) {
 function landTripFish(A) {
   const c = A.fish;
   A.p.cash += c.value; A.earned += c.value;
-  if (c.f.kind === 'boot') losePatience(A.p, PATIENCE.boot, true);
+  if (fishTrip.relax) {}                          // Just Fishing: no patience to win or lose
+  else if (c.f.kind === 'boot') losePatience(A.p, PATIENCE.boot, true);
   else { gainPatience(A.p, PATIENCE.catch); A.patienceMsg = `+${PATIENCE.catch} patience`; A.patienceT = 1.4; }
   if (!fishTrip) return;
   A.catches.push(c);
@@ -4615,6 +4643,7 @@ function drawFishTrip() {
 
   for (const A of fishTrip.anglers.values()) drawAngler(A);
 
+  if (fishTrip.relax) { drawJustFishingHeader(); return; }
   // Header: title, clock, and each player's haul
   ctx.shadowColor = 'rgba(0,0,0,0.7)'; ctx.shadowBlur = 8;
   text('FISHING TRIP', W / 2, 34, 28, '#7dd3fc', 900);
@@ -4634,6 +4663,18 @@ function drawFishTrip() {
   }
   drawSmallButton('tripBack', tripButtons()[0].box, fishTrip.over ? '‹  Back' : '‹  Stop fishing');
   if (fishTrip.over) drawTripResults();
+}
+function drawJustFishingHeader() {
+  const A = fishTrip.anglers.get(left);
+  ctx.shadowColor = 'rgba(0,0,0,0.7)'; ctx.shadowBlur = 8;
+  text('JUST FISHING', W / 2, 34, 28, '#7dd3fc', 900);
+  text('No clock, no patience. Just the lake.', W / 2, 64, 13, '#bae6fd', 600);
+  ctx.shadowBlur = 0;
+  const lbs = A.catches.reduce((s, c) => s + c.lbs, 0);
+  const best = A.catches.filter(c => c.f.kind !== 'boot').sort((a, b) => b.lbs - a.lbs)[0];
+  text(`${A.catches.length} caught  ·  ${fmtLbs(lbs)}`, W - 30, 30, 14, '#e2e8f0', 800, 'right');
+  if (best) text(`Biggest: ${best.f.name}  ${fmtLbs(best.lbs)}`, W - 30, 50, 12, '#bae6fd', 700, 'right');
+  drawSmallButton('tripBack', tripButtons()[0].box, '‹  Main menu');
 }
 function drawAngler(A) {
   const p = A.p, dir = tripDir(p), wy = TRIP.water, x0 = dockX(p);
@@ -4774,6 +4815,162 @@ function drawTripResults() {
   text(hintsOn && !touchMode ? 'Back to the match (Enter)' : 'Back to the match', b.x + b.w / 2, b.y + b.h / 2, 16, '#7dd3fc', 800);
 }
 
+// =====================================================================
+// ZEN MODE
+// Just you, one ball and a permanent Ice Wall down the middle: squash against the ice.
+// No spells, stimulants, junk, money or CPU. Seven lives; every miss costs one.
+// =====================================================================
+const ZEN = { lives: 7, speed: 330, speedUp: 1.025, maxSpeed: 720, hw: 8 };
+const ZEN_PAUSE = { x: W - 68, y: 24, w: 44, h: 36 };   // on the quiet side, clear of the ice
+let zen = null;
+let zenBest = 0;                // longest rally ever (saved)
+try { zenBest = Number(localStorage.getItem('wiffwaff-zen')) || 0; } catch (e) {}
+function startZen() {
+  vsAI = true; menuIndex = 10;
+  left.y = H / 2 - PADDLE.h / 2;
+  resetCaster(left); resetStims(left); resetJunk(left);
+  SPELLS.forEach(s => s.reset && s.reset());
+  particles.length = 0; popups.length = 0; touchTargets.clear();
+  zen = { lives: ZEN.lives, rally: 0, longest: 0, hits: 0, over: false, paused: false, newBest: false };
+  balls = [makeBall(H / 2, 'ball')];
+  zenServe();
+  mode = 'zen'; selIndex = 0;
+  [392, 523, 659].forEach((f, i) => tone(f, 0.14, 'triangle', 0.035, i * 0.1));
+}
+// The ball appears against the ice, blinks, then drifts out towards you.
+function zenServe() {
+  const b = balls[0];
+  b.x = W / 2 - ZEN.hw - b.r - 4; b.y = 160 + Math.random() * (H - 320); b.vx = b.vy = 0;
+  b.speed = ZEN.speed; b.trail.length = 0; b.touched = false; b.onFire = null; b.spikedBy = null;
+  b.serveTimer = 1.2; b.state = 'serve';
+  zen.rally = 0;
+}
+function saveZenBest() {
+  if (zen.longest <= zenBest) return;
+  zenBest = zen.longest;
+  try { localStorage.setItem('wiffwaff-zen', String(zenBest)); } catch (e) {}
+}
+function updateZen(dt) {
+  if (zen.over || zen.paused) return;
+  movePaddle(left, keyDir(left) || touchDir(left), PADDLE.speed, dt);
+  const b = balls[0];
+  if (b.state === 'serve') {
+    if ((b.serveTimer -= dt) <= 0) {
+      const a = (Math.random() * 2 - 1) * 0.35;
+      b.vx = -Math.cos(a) * b.speed; b.vy = Math.sin(a) * b.speed; b.state = 'live';
+    }
+    return;
+  }
+  if (b.state !== 'live') return;
+  const steps = Math.max(1, Math.ceil(b.speed * dt / 5)), h = dt / steps;
+  for (let i = 0; i < steps; i++) {
+    b.x += b.vx * h; b.y += b.vy * h;
+    if (b.y < b.r) { b.y = b.r; b.vy = Math.abs(b.vy); tone(300, 0.04); }
+    else if (b.y > H - b.r) { b.y = H - b.r; b.vy = -Math.abs(b.vy); tone(300, 0.04); }
+    if (b.vx > 0 && b.x + b.r > W / 2 - ZEN.hw) {           // off the ice
+      b.x = W / 2 - ZEN.hw - b.r; b.vx = -Math.abs(b.vx);
+      burst(b.x, b.y, '#bae6fd', 10, 200);
+      tone(1200, 0.04, 'triangle', 0.04);
+    }
+    if (b.vx < 0 && overlapsPaddle(b, left)) {              // your return
+      const rel = paddleRel(left, b.y), ang = rel * Math.PI * 0.3;
+      b.speed = Math.min(ZEN.maxSpeed, b.speed * ZEN.speedUp);
+      b.vx = Math.cos(ang) * b.speed; b.vy = Math.sin(ang) * b.speed;
+      b.x = left.x + PADDLE.w + b.r; b.touched = true;
+      burst(b.x, b.y, left.color, 14, 260);
+      tone(440, 0.06);
+      zen.rally++; zen.hits++;
+      if (zen.rally > zen.longest) zen.longest = zen.rally;
+      if (zen.rally > zenBest && zenBest > 0 && !zen.newBest) {
+        zen.newBest = true;
+        popup('NEW BEST RALLY!', W * 3 / 4, H / 2 + 110, '#facc15', 20);
+        [784, 988, 1175].forEach((f, j) => tone(f, 0.1, 'triangle', 0.03, j * 0.08));
+      } else if (zen.rally % 10 === 0) popup(`${zen.rally} in a row`, W * 3 / 4, H / 2 + 110, '#7dd3fc', 18);
+    }
+    if (b.x < -b.r * 3) { zenMiss(); return; }
+  }
+  b.trail.push({ x: b.x, y: b.y });
+  if (b.trail.length > 16) b.trail.shift();
+}
+function zenMiss() {
+  const b = balls[0];
+  burst(0, Math.max(0, Math.min(H, b.y)), '#7dd3fc', 30, 300);
+  b.state = 'out'; b.trail.length = 0;
+  zen.lives--; shake = 0.2; flash = 0.5;
+  saveZenBest();
+  if (zen.lives <= 0) {
+    zen.over = true; selIndex = 0;
+    [523, 440, 392, 330].forEach((f, i) => tone(f, 0.3, 'sine', 0.04, i * 0.18));
+  } else {
+    tone(330, 0.2, 'sine', 0.04); tone(247, 0.3, 'sine', 0.04, 0.12);
+    zenServe();
+  }
+}
+function zenButtons() {
+  if (!zen) return [];
+  if (zen.over) return [
+    { id: 'zenAgain', cy: H / 2 + 90,  hover: () => { selIndex = 0; }, click: startZen },
+    { id: 'zenMenu',  cy: H / 2 + 162, hover: () => { selIndex = 1; }, click: () => { mode = 'menu'; } },
+  ];
+  if (zen.paused) return [
+    { id: 'zenResume', cy: H / 2 + 20, hover: () => { selIndex = 0; }, click: () => { zen.paused = false; } },
+    { id: 'zenMenu',   cy: H / 2 + 92, hover: () => { selIndex = 1; }, click: () => { mode = 'menu'; } },
+  ];
+  return [{ id: 'pause', box: ZEN_PAUSE, hover: () => {}, click: () => { zen.paused = true; selIndex = 0; touchTargets.clear(); } }];
+}
+function zenKey(k, isUp, isDown) {
+  if (zen.over || zen.paused) {
+    if (isUp || isDown) { selIndex = 1 - selIndex; tick(); }
+    else if (k === 'Enter' || k === ' ') zenButtons()[selIndex].click();
+    else if (k === 'Escape' || k === 'p') { if (zen.paused) zen.paused = false; else mode = 'menu'; }
+    else if (k === 'q') mode = 'menu';
+  } else if (k === 'Escape' || k === 'p') { zen.paused = true; selIndex = 0; }
+}
+function drawZenHud() {
+  // The quiet side of the ice: this rally, big and faint
+  ctx.globalAlpha = 0.28;
+  text(String(zen.rally), W * 3 / 4, H / 2 - 10, 140, '#bae6fd', 900);
+  ctx.globalAlpha = 1;
+  text('RALLY', W * 3 / 4, H / 2 + 62, 13, 'rgba(186,230,253,0.7)', 800);
+  text(`longest this game ${zen.longest}  ·  best ever ${Math.max(zenBest, zen.longest)}`, W * 3 / 4, H / 2 + 84, 12, 'rgba(186,230,253,0.55)', 600);
+  ctx.shadowColor = 'rgba(125,211,252,0.6)'; ctx.shadowBlur = 16;
+  text('ZEN', W * 3 / 4, 44, 30, '#e0f2fe', 900);
+  ctx.shadowBlur = 0;
+  // Lives: seven little balls under the title, hollow once lost
+  for (let i = 0; i < ZEN.lives; i++) {
+    const x = W * 3 / 4 + (i - (ZEN.lives - 1) / 2) * 24, y = 86, alive = i < zen.lives;
+    if (alive) { ctx.shadowColor = left.color; ctx.shadowBlur = 10; ctx.fillStyle = left.color; circle(x, y, 7); ctx.fill(); ctx.shadowBlur = 0; }
+    else { ctx.strokeStyle = 'rgba(148,163,184,0.5)'; ctx.lineWidth = 1.5; circle(x, y, 6); ctx.stroke(); }
+  }
+  if (hintsOn && !zen.over && !zen.paused) {
+    ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6;
+    if (touchMode) text('Drag anywhere to move', W * 3 / 4, H - 24, 13, 'rgba(226,232,240,0.7)', 500);
+    else {
+      text('W/S or ↑/↓ to move', W * 3 / 4, H - 40, 13, 'rgba(226,232,240,0.7)', 500);
+      text('Esc pause  ·  M mute  ·  N music', W * 3 / 4, H - 20, 13, 'rgba(226,232,240,0.7)', 500);
+    }
+    ctx.shadowBlur = 0;
+  }
+  if (!zen.over && !zen.paused) drawPauseButton(ZEN_PAUSE);
+  if (zen.paused) {
+    dimOverlay(0.6);
+    text('Paused', W / 2, H / 2 - 80, 56, '#e0f2fe', 800);
+    optionBox('Resume', H / 2 + 20, selIndex === 0, '#7dd3fc');
+    optionBox('Main menu', H / 2 + 92, selIndex === 1, '#7dd3fc');
+  }
+  if (zen.over) {
+    dimOverlay(0.65);
+    ctx.shadowColor = '#7dd3fc'; ctx.shadowBlur = 30;
+    text('Out of lives', W / 2, H / 2 - 150, 56, '#e0f2fe', 800);
+    ctx.shadowBlur = 0;
+    text(`${zen.hits} returns  ·  longest rally ${zen.longest}`, W / 2, H / 2 - 90, 22, COLORS.text, 700);
+    text(zen.newBest ? `★ New best rally: ${zenBest} ★` : `Best ever: ${zenBest}`, W / 2, H / 2 - 52, 18, zen.newBest ? '#facc15' : '#bae6fd', 700);
+    text('Breathe. Go again whenever you like.', W / 2, H / 2 - 18, 14, COLORS.dim, 500);
+    optionBox('Play again', H / 2 + 90, selIndex === 0, '#7dd3fc');
+    optionBox('Main menu', H / 2 + 162, selIndex === 1, '#7dd3fc');
+  }
+}
+
 function drawFlipMessage() {
   const p = 1 - flipTimer / FLIP_TIME;
   ctx.globalAlpha = Math.min(1, p * 4);
@@ -4870,6 +5067,8 @@ function drawBoard() {
   }
 
   pitch().draw();
+  const zenOn = mode === 'zen' && zen;
+  if (zenOn) drawIceWall(1, ZEN.hw);
   if (inMatch && spellsOn) for (const s of SPELLS) if (s.drawBelow) s.drawBelow();
 
   // Scores
@@ -4886,8 +5085,8 @@ function drawBoard() {
   if (inMatch) { drawActionButtons(left); drawActionButtons(right); drawJunkButtons(left); drawJunkButtons(right); }
 
   drawPaddle(left);
-  drawPaddle(right);
-  if (inMatch) balls.forEach(drawBall);
+  if (!zenOn) drawPaddle(right);
+  if (inMatch || zenOn) balls.forEach(drawBall);
   if (inMatch && stimsOn) drawTrips();
   if (inMatch && spellsOn) for (const s of SPELLS) if (s.drawAbove) s.drawAbove();
   if (minigame && (mode === 'minigame' || mode === 'paused' || mode === 'flip' || mode === 'blackjack')) minigame.draw();
@@ -4911,6 +5110,7 @@ function drawBoard() {
     ctx.fillStyle = `rgba(255,255,255,${flash * 0.08})`;
     ctx.fillRect(0, 0, W, H);
   }
+  if (zenOn) drawZenHud();
 
   if (mode === 'play' || mode === 'flip') {
     const label = [vsAI ? diff().name : '2 Players', doubleTrouble ? 'Double Trouble' : null].filter(Boolean).join('  ·  ');
