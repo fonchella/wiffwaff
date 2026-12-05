@@ -308,7 +308,9 @@ function loadSettings() {
     if (Number.isInteger(s.diff) && DIFFICULTIES[s.diff]) diffIndex = s.diff;
   } catch (e) {}
 }
+let tut = null;                // the tutorial, while it's running (see TUTORIAL)
 function saveSettings() {
+  if (tut) return;             // the tutorial switches things on and off: don't remember those
   try { localStorage.setItem('wiffwaff', JSON.stringify({ doubleTrouble, spellsOn, stimsOn, hintsOn, junkOn, pitch: pitchIndex, diff: diffIndex })); } catch (e) {}
 }
 loadSettings();
@@ -948,6 +950,7 @@ function tryCast(p, s) {
     popup('BURNOUT', sideX(p), 185, '#ef4444', 20);
     tone(90, 0.4, 'sawtooth', 0.05, 0.15);
   }
+  if (p === left) tutNote('cast');
   return true;
 }
 function cycleSpell(p, step) {
@@ -1425,6 +1428,7 @@ function useStim(p, s) {
   if (s.inject) { p.dose += s.dose; p.inSystem = s.id; }
   s.use(p);
   if (p.dose > CHEM.doseMax) overdose(p);
+  if (p === left) tutNote('stim');
   return true;
 }
 function overdose(p) {
@@ -1511,7 +1515,7 @@ function onKey(key) {
   if (k === 'm') { muted = !muted; return; }
 
   if (mode === 'menu') {
-    const n = 9;
+    const n = 10;
     if (isUp)   { menuIndex = (menuIndex + n - 1) % n; tick(); }
     else if (isDown) { menuIndex = (menuIndex + 1) % n; tick(); }
     else if ((isLeft || isRight) && menuIndex === 6) toggleJunk();
@@ -1540,6 +1544,8 @@ function onKey(key) {
     if (minigame.onKey) minigame.onKey(k);
   } else if (mode === 'blackjack') {
     bjKey(k);
+  } else if (mode === 'fishing') {
+    tripKey(k);
   } else if (mode === 'over' || mode === 'paused') {
     if (isUp || isDown) { const n = buttons().length; selIndex = (selIndex + (isUp ? n - 1 : 1)) % n; tick(); }
     else if (k === 'Enter') buttons()[selIndex].click();
@@ -1547,6 +1553,7 @@ function onKey(key) {
     else if (mode === 'paused' && (k === 'p' || k === 'Escape' || k === ' ')) mode = prevMode;
     else if (k === 'q' || (mode === 'over' && k === 'Escape')) mode = 'menu';
   } else if (mode === 'play') {
+    if (tut && tutKey(k)) return;
     if (k === 'Escape' || (vsAI && k === 'p')) { prevMode = mode; mode = 'paused'; selIndex = 0; return; }
     // Every player action, looked up in CONTROLS (see there for the layout).
     for (const p of vsAI ? [left] : [left, right]) {
@@ -1588,8 +1595,8 @@ const CONTROLS = {
 };
 const CONTROL_NAMES = [
   ['up', 'Move up'], ['down', 'Move down'], ['spellPrev', 'Spell ‹'], ['spellNext', 'Spell ›'], ['cast', 'Cast spell'],
-  ['stimNext', 'Choose stimulant'], ['stimUse', 'Use stimulant'], ['junkNext', 'Choose junk'], ['junkUse', 'Use junk / hook'],
-  ['cure', 'Cure'], ['sacrifice', 'Sacrifice'], ['court', 'Court'], ['act', 'Mini-game action'],
+  ['stimNext', 'Choose stimulant'], ['stimUse', 'Use stimulant'], ['junkNext', 'Choose junk'], ['junkUse', 'Use junk'],
+  ['cure', 'Cure'], ['sacrifice', 'Sacrifice'], ['court', 'Court'], ['act', 'Mini-game / fishing'],
 ];
 function keysFor(p, action) {
   const base = CONTROLS[p === left ? 'left' : 'right'][action] || [];
@@ -1623,9 +1630,10 @@ function buttons() {
       { id: 'stims',  box: { x: W / 2 + 4,   y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 5; }, click: toggleStims },
       { id: 'junk',   box: { x: W / 2 + 124, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 6; }, click: toggleJunk },
       { id: 'hints',  box: { x: W / 2 + 244, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 7; }, click: toggleHints },
-      { id: 'book',   cy: 455, hover: () => { menuIndex = 8; }, click: openBook },
+      { id: 'book',   box: { x: W / 2 - 180, y: 427, w: 176, h: 56 }, hover: () => { menuIndex = 8; }, click: openBook },
+      { id: 'tut',    box: { x: W / 2 + 4, y: 427, w: 176, h: 56 }, hover: () => { menuIndex = 9; }, click: startTutorial },
     ];
-    case 'play': return [...actionButtons(), ...junkButtons()];
+    case 'play': return [...tutButtons(), ...actionButtons(), ...junkButtons()];
     case 'difficulty': return [
       ...DIFFICULTIES.map((d, i) => ({ id: 'd' + i, cy: 210 + i * 72, hover: () => { diffIndex = i; }, click: () => { diffIndex = i; startMatch(); } })),
       backButton,
@@ -1634,9 +1642,11 @@ function buttons() {
     case 'paused': return [
       { id: 'resume', cy: H / 2 - 20, hover: () => { selIndex = 0; }, click: () => { mode = prevMode; } },
       { id: 'bj',     cy: H / 2 + 52, hover: () => { selIndex = 1; }, click: openBlackjack },
-      { id: 'quit',   cy: H / 2 + 124, hover: () => { selIndex = 2; }, click: () => { mode = 'menu'; } },
+      { id: 'fish',   cy: H / 2 + 124, hover: () => { selIndex = 2; }, click: openTrip },
+      { id: 'quit',   cy: H / 2 + 196, hover: () => { selIndex = 3; }, click: () => { mode = 'menu'; } },
     ];
     case 'blackjack': return blackjackButtons();
+    case 'fishing': return tripButtons();
     case 'over': return [
       { id: 'again', cy: H / 2 + 70,  hover: () => { selIndex = 0; }, click: startMatch },
       { id: 'menu',  cy: H / 2 + 142, hover: () => { selIndex = 1; }, click: () => { mode = 'menu'; } },
@@ -1754,6 +1764,7 @@ canvas.addEventListener('touchstart', e => {
     const pt = canvasPoint(t), b = buttonAt(pt.x, pt.y);
     if (b) { b.hover(); b.click(); mouseOver = null; continue; }
     if (hudTap(pt.x, pt.y)) continue;
+    if (mode === 'fishing') { tripPointer(t.identifier, pt.x); continue; }
     if (mode === 'minigame') minigameTap(touchOwner(pt.x));
     if (mode === 'play' || mode === 'minigame') touchTargets.set(t.identifier, { p: touchOwner(pt.x), y: pt.y });
   }
@@ -1765,7 +1776,7 @@ canvas.addEventListener('touchmove', e => {
     if (tt) tt.y = canvasPoint(t).y;
   }
 }, { passive: false });
-const endTouch = e => { e.preventDefault(); for (const t of e.changedTouches) touchTargets.delete(t.identifier); };
+const endTouch = e => { e.preventDefault(); for (const t of e.changedTouches) { touchTargets.delete(t.identifier); tripHeld.delete(t.identifier); } };
 canvas.addEventListener('touchend', endTouch, { passive: false });
 canvas.addEventListener('touchcancel', endTouch, { passive: false });
 // A pause button for touch screens (and mice), between the scores.
@@ -1785,7 +1796,7 @@ function makeBall(homeY, colorKey) {
 function startMatch() {
   left.score = right.score = 0;
   left.y = right.y = H / 2 - PADDLE.h / 2;
-  winner = null; minigame = null; lastPoint = null;
+  winner = null; minigame = null; lastPoint = null; lastTripAt = null; fishTrip = null;
   particles.length = 0; popups.length = 0;
   resetCaster(left); resetCaster(right);
   resetStims(left); resetStims(right);
@@ -1867,7 +1878,8 @@ function scorePoint(p, nextServeDir, b) {
   p.score++;
   gainMana(p, MANA.pointGain);
   prizeMoney(p);
-  if (p.score >= winScore()) endMatch(p);
+  if (p === left) tutNote('score');
+  if (p.score >= winScore() && !tut) endMatch(p);
   else { tone(220, 0.25, 'sawtooth', 0.04); serveBall(b, nextServeDir); }
 }
 
@@ -1994,6 +2006,7 @@ function hitPaddle(b, p, side) {
   b.vx = Math.cos(angle) * b.speed * side;
   b.vy = Math.sin(angle) * b.speed;
   junkOnHit(p, b, Math.abs(rel) > MANA.edgeZone);   // a Spring fires it back faster
+  if (p === left) { tutNote('return'); if (Math.abs(rel) > MANA.edgeZone) tutNote('edge'); }
   b.x = side === 1 ? p.x + PADDLE.w + b.r : p.x - b.r;
   b.touched = true;
   burst(b.x, b.y, p.color, 14, 260);
@@ -2047,6 +2060,7 @@ function updateBall(b, dt) {
 
 function update(dt) {
   clock += dt;
+  if (tut) tutUpdate(dt);
   for (let i = particles.length - 1; i >= 0; i--) {
     const q = particles[i];
     q.x += q.vx * dt; q.y += q.vy * dt;
@@ -2071,6 +2085,7 @@ function update(dt) {
     return;
   }
   if (mode === 'blackjack') { updateBlackjack(dt); return; }
+  if (mode === 'fishing') { updateFishTrip(dt); return; }
   if (mode === 'minigame') { minigame.update(dt); return; }
   if (mode !== 'play') return;
 
@@ -2083,7 +2098,7 @@ function update(dt) {
     movePaddle(right, keyDir(right) || touchDir(right), PADDLE.speed, dt);
   }
 
-  if (vsAI) {
+  if (vsAI && !tut) {
     // The CPU sacrifices a point to hold you off when you're one point from winning.
     aiSacClock -= dt;
     if (aiSacClock <= 0) {
@@ -2098,7 +2113,7 @@ function update(dt) {
     updateStims(right, dt);
     updateTrip(left, dt);
     updateTrip(right, dt);
-    if (vsAI) aiStims(dt);
+    if (vsAI && !tut) aiStims(dt);
   }
   if (junkOn) updateJunk(dt);
   if (spellsOn) {
@@ -2108,7 +2123,7 @@ function update(dt) {
       if (s.update) s.update(dt);
       if (mode !== 'play') return;   // a bomb started a pitch flip
     }
-    if (vsAI) aiCast(dt);
+    if (vsAI && !tut) aiCast(dt);
     if (mode !== 'play') return;     // the CPU's cast started a mini-game
   }
 
@@ -2383,7 +2398,7 @@ function awardPoint(p, flipMsg) {
   gainMana(p, MANA.pointGain);
   prizeMoney(p);
   popup('+1', sideX(p), 110, p.color, 30);
-  if (p.score >= winScore()) endMatch(p);
+  if (p.score >= winScore() && !tut) endMatch(p);
 }
 // ---------------- POINT SACRIFICE (a cutscene) ----------------
 // The sacrificer carries the other paddle to a cliff edge, balanced on top in a T, and throws it off.
@@ -2519,11 +2534,6 @@ function startSacrifice(p) {
 //   cdStarts(p)          optional: called after use(); false when that use shouldn't start the cooldown
 const SPRING = { price: 30, boost: 0.3, cap: 1600, cooldown: 30 };
 const MAGNET = { price: 45, charges: 3, time: 2.5, pull: 9, cooldown: 25 };
-// Fishing: wait = seconds before a bite [min, max]; bite = seconds you have to hook it.
-// reel: how fast the reel winds in (divided by 0.5 + the fish's strength), in full lines a second.
-// pay: every fish's $/lb in the table below is multiplied by this; boot: what an Old Boot fetches.
-// cooldown: seconds from one cast until you can cast again.
-const ROD = { price: 25, wait: [3, 9], bite: 0.9, reel: 0.45, pay: 3, boot: 5, cooldown: 30 };
 // The fish. lbs: weight range (most are near the bottom of it); perLb: $ per lb;
 // power: how hard it fights; rarity: its weight in the draw (bigger = more common).
 // len/tall/mark only change how it's drawn.
@@ -2542,11 +2552,13 @@ const FISH = [
   { id: 'coelacanth', name: 'Coelacanth',    lbs: [80, 200],   perLb: 1.5, power: 1.7, rarity: 0.5, color: '#1e3a8a', belly: '#93c5fd', len: 1.2,  tall: 0.4,  mark: 'spots' },
 ];
 const fmtLbs = w => `${w.toFixed(w < 10 ? 2 : 1)} lbs`;
-function rollFish() {
-  let r = Math.random() * FISH.reduce((s, f) => s + f.rarity, 0), f = FISH[0];
-  for (const x of FISH) if ((r -= x.rarity) < 0) { f = x; break; }
+// depth 0..1: how far out you cast. Deep water favours the big fighters, the shallows the small fry.
+const fishOdds = (f, depth) => f.rarity * Math.exp(3 * (depth - 0.5) * (f.power - 0.8));
+function rollFish(depth = 0.5) {
+  let r = Math.random() * FISH.reduce((s, f) => s + fishOdds(f, depth), 0), f = FISH[0];
+  for (const x of FISH) if ((r -= fishOdds(x, depth)) < 0) { f = x; break; }
   const frac = Math.pow(Math.random(), 2.2), lbs = f.lbs[0] + (f.lbs[1] - f.lbs[0]) * frac;
-  return { f, lbs, frac, strength: f.power * (0.7 + 0.6 * frac), value: f.perLb ? Math.max(1, Math.round(f.perLb * ROD.pay * lbs)) : ROD.boot };
+  return { f, lbs, frac, strength: f.power * (0.7 + 0.6 * frac), value: f.perLb ? Math.max(1, Math.round(f.perLb * TRIP.pay * lbs)) : TRIP.boot };
 }
 // Personal bests (heaviest of each fish), kept between visits
 let fishRecords = {};
@@ -2679,47 +2691,6 @@ const JUNK = [
       });
     },
   },
-  {
-    id: 'rod', name: 'Fishing Rod', color: '#38bdf8', cooldown: ROD.cooldown,
-    cdBlocks: p => !p.junk.rod || p.junk.fishing.state === 'idle',   // only casting waits; hooking never does
-    cdStarts: p => p.junk.fishing.state === 'cast',
-    desc: `Cast a line into your own half and fish while you play. Hook the bite in time and the reel winds it in by itself. Fish sell by the pound.`,
-    rule: `Fishing Rod ($${ROD.price}): yours for the match, one cast every ${ROD.cooldown}s. When the bobber dives, press use fast to hook it, then it reels itself in. If the ball hits your bobber, the line is cut.`,
-    reset(p) { p.junk.rod = false; p.junk.fishing = { state: 'idle', t: 0 }; p.junk.card = null; p.junk.aiT = 0; },
-    active: p => p.junk.rod && (p.junk.fishing.state === 'bite' || p.junk.fishing.state === 'hooked'),
-    label(p) {
-      if (!p.junk.rod) return `$${ROD.price}`;
-      return { idle: 'CAST', cast: 'WAIT', wait: 'WAIT', bite: 'HOOK!', hooked: 'REELING', rest: '...' }[p.junk.fishing.state];
-    },
-    problem(p) {
-      if (!p.junk.rod) return p.cash < ROD.price ? `Costs $${ROD.price}` : null;
-      const s = p.junk.fishing.state;
-      return s === 'cast' ? 'Casting...' : s === 'rest' ? 'Baiting the hook...' : s === 'hooked' ? 'Reeling in: keep the ball off your line!' : null;
-    },
-    use(p) {
-      if (!p.junk.rod) { p.cash -= ROD.price; p.junk.rod = true; popup('GONE FISHING!', sideX(p), 250, this.color, 18); }
-      const F = p.junk.fishing;
-      if (F.state === 'idle') castLine(p);
-      else if (F.state === 'wait') endFishing(p, 'TOO EARLY! FISH SCARED', '#94a3b8');
-      else if (F.state === 'bite') hookFish(p);
-    },
-    update(dt) {
-      if (vsAI) aiFish(right, dt);
-      for (const p of [left, right]) if (p.junk.rod) updateFishing(p, dt);
-    },
-    drawPaddle(p) { if (p.junk.rod) drawFishing(p); },
-    icon(cx, cy, s, flip) {
-      // A rod, its reel and a dangling hook
-      const d = flip ? -1 : 1;
-      ctx.strokeStyle = '#d97706'; ctx.lineWidth = Math.max(1.5, s * 0.09); ctx.lineCap = 'round';
-      ctx.beginPath(); ctx.moveTo(cx - d * s * 0.4, cy + s * 0.38); ctx.quadraticCurveTo(cx, cy - s * 0.1, cx + d * s * 0.4, cy - s * 0.38); ctx.stroke();
-      ctx.lineCap = 'butt';
-      ctx.fillStyle = '#334155'; ctx.beginPath(); ctx.arc(cx - d * s * 0.22, cy + s * 0.18, s * 0.12, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(cx + d * s * 0.4, cy - s * 0.38); ctx.lineTo(cx + d * s * 0.4, cy + s * 0.1);
-      ctx.arc(cx + d * s * 0.33, cy + s * 0.1, s * 0.07, 0, Math.PI); ctx.stroke();
-    },
-  },
 ];
 let junkOn = savedJunkOn;               // menu toggle (remembered)
 let aiJunkClock = 0;
@@ -2737,6 +2708,7 @@ function useJunk(p, j) {
   if (problem) { p.stimMsg = problem; p.stimMsgTimer = 1.4; p.msg = problem; p.msgTimer = 1.4; tone(140, 0.12, 'square', 0.04); return false; }
   j.use(p);
   if (j.cooldown && (!j.cdStarts || j.cdStarts(p))) (p.junk.cd = p.junk.cd || {})[j.id] = j.cooldown;
+  if (p === left) tutNote('junk');
   return true;
 }
 function junkOnHit(p, b, edge) { if (junkOn) for (const j of JUNK) if (j.onHit) j.onHit(p, b, edge); }
@@ -2744,15 +2716,16 @@ function junkOnPoint() { for (const j of JUNK) if (j.onPoint) j.onPoint(); }
 function updateJunk(dt) {
   for (const j of JUNK) if (j.update) j.update(dt);
   for (const p of [left, right]) if (p.junk.cd) for (const id in p.junk.cd) p.junk.cd[id] = Math.max(0, p.junk.cd[id] - dt);
-  if (vsAI && (aiJunkClock -= dt) <= 0) {
+  if (vsAI && !tut && (aiJunkClock -= dt) <= 0) {
     aiJunkClock = 0.25;
     for (const j of JUNK) if (!junkProblem(right, j) && j.aiWants && j.aiWants(right) && Math.random() < diff().aiCast * 1.5) { useJunk(right, j); break; }
   }
 }
-// Buttons: a row under the top panel (or in the top corner when stimulants are off).
+// Buttons: a column in each bottom corner (the first piece at the very bottom), mirroring the
+// cash/cure/sacrifice/court column in the top corners.
 function junkBoxes(p) {
-  const y = stimsOn ? 118 : 8;
-  return JUNK.map((j, i) => ({ x: p === left ? 64 + i * 58 : W - 64 - 52 - i * 58, y, w: 52, h: 40 }));
+  const x = p === left ? 6 : W - 58;
+  return JUNK.map((j, i) => ({ x, y: H - 48 - i * 46, w: 52, h: 40 }));
 }
 function junkButtons() {
   if (!junkOn) return [];
@@ -2790,165 +2763,16 @@ function drawJunkButtons(p) {
     }
   });
   if (keyHint(p) && !(vsAI && p === right)) {
-    const bs = junkBoxes(p), x = p === left ? bs[0].x : bs[0].x + bs[0].w;
-    text(`${key1(p, 'junkNext')} choose · ${key1(p, 'junkUse')} use`, x, bs[0].y + bs[0].h + 10, 9, '#a8a29e', 700, p === left ? 'left' : 'right');
+    const bs = junkBoxes(p), top = bs[bs.length - 1].y, x = bs[0].x + bs[0].w / 2;
+    text(`${key1(p, 'junkNext')} choose`, x, top - 21, 9, '#a8a29e', 700);
+    text(`${key1(p, 'junkUse')} use`, x, top - 10, 9, '#a8a29e', 700);
   }
-  drawCatchCard(p);
 }
 function drawJunkOnPaddle(p) {
   if (!junkOn || !p.junk) return;
   for (const j of JUNK) if (j.drawPaddle) j.drawPaddle(p);
 }
 
-// ---------- Fishing ----------
-function rodTip(p) { return { x: p.x + PADDLE.w / 2 + (p === left ? 22 : -22), y: p.y - 24 }; }
-function castLine(p) {
-  const F = p.junk.fishing, tip = rodTip(p);
-  Object.assign(F, {
-    state: 'cast', t: 0.5, sx: tip.x, sy: tip.y,
-    bx: p === left ? 150 + Math.random() * 130 : W - 150 - Math.random() * 130,
-    by: Math.max(175, Math.min(H - 45, p.y + PADDLE.h / 2 + (Math.random() - 0.5) * 120)),
-    wait: ROD.wait[0] + Math.random() * (ROD.wait[1] - ROD.wait[0]), nibble: 0, nibbleT: 0.8 + Math.random() * 1.5, fish: null,
-  });
-  tone(900, 0.12, 'sine', 0.03); tone(450, 0.2, 'sine', 0.03, 0.1);
-}
-function endFishing(p, msg, color) {
-  const F = p.junk.fishing;
-  if (msg) popup(msg, F.bx, F.by - 34, color, 14);
-  F.state = 'rest'; F.t = 1; F.fish = null;
-}
-function hookFish(p) {
-  const F = p.junk.fishing;
-  Object.assign(F, { state: 'hooked', fish: rollFish(), progress: 0, surge: 0, surgeT: 1 + Math.random() * 1.5, clickT: 0 });
-  popup('FISH ON!', F.bx, F.by - 34, '#38bdf8', 16);
-  tone(300, 0.08, 'square', 0.04); tone(600, 0.1, 'square', 0.04, 0.06);
-}
-function updateFishing(p, dt) {
-  const F = p.junk.fishing;
-  if (p.junk.card && (p.junk.card.t -= dt) <= 0) p.junk.card = null;
-  if (F.state === 'idle') return;
-  if (F.state === 'rest') { if ((F.t -= dt) <= 0) F.state = 'idle'; return; }
-  if (F.state === 'cast') { if ((F.t -= dt) <= 0) F.state = 'wait'; return; }
-  // The ball smacking into the bobber ends it
-  for (const b of balls) if (b.state === 'live' && Math.hypot(b.x - F.bx, b.y - F.by) < b.r + 12) {
-    endFishing(p, F.state === 'hooked' ? 'SNAP! BALL CUT THE LINE' : 'SPLASH! FISH SCARED', '#f87171');
-    tone(160, 0.2, 'sawtooth', 0.04);
-    return;
-  }
-  if (F.state === 'wait') {
-    F.nibble = Math.max(0, F.nibble - dt);
-    if ((F.nibbleT -= dt) <= 0) { F.nibble = 0.22; F.nibbleT = 0.8 + Math.random() * 2; tone(760, 0.03, 'sine', 0.015); }
-    if ((F.wait -= dt) <= 0) {
-      F.state = 'bite'; F.t = ROD.bite;
-      p.junkSel = junkIndex('rod');     // so the use key hooks it
-      tone(880, 0.06, 'square', 0.05); tone(1320, 0.08, 'square', 0.05, 0.07);
-    }
-  } else if (F.state === 'bite') {
-    if ((F.t -= dt) <= 0) {
-      popup('MISSED IT', F.bx, F.by - 34, '#94a3b8', 13);
-      F.state = 'wait'; F.wait = ROD.wait[0] + Math.random() * (ROD.wait[1] - ROD.wait[0]);
-    }
-  } else if (F.state === 'hooked') {
-    // The reel winds itself in. Big fish take longer, and every so often the fish thrashes,
-    // which stalls the reel: all the while the ball can still cut your line.
-    const s = F.fish.strength;
-    F.surge = Math.max(0, F.surge - dt);
-    if ((F.surgeT -= dt) <= 0) {
-      F.surge = 0.4 + Math.random() * 0.5 * s;
-      F.surgeT = F.surge + 1 + Math.random() * 2 / s;
-      tone(120, 0.25, 'sawtooth', 0.03);
-    }
-    F.progress += (F.surge > 0 ? -0.04 : ROD.reel / (0.5 + s)) * dt;
-    if ((F.clickT -= dt) <= 0 && !(F.surge > 0)) { F.clickT = 0.12; tone(1100 + Math.random() * 300, 0.02, 'square', 0.008); }
-    if (F.progress >= 1) landFish(p);
-  }
-}
-function landFish(p) {
-  const F = p.junk.fishing, c = F.fish;
-  p.cash += c.value;
-  p.junk.card = { ...c, record: saveFishRecord(c), t: 3.2 };
-  popup(`+$${c.value}`, F.bx, F.by - 34, '#4ade80', 18);
-  endFishing(p);
-  [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.09, 'triangle', 0.05, i * 0.07));
-}
-// The CPU's fishing: casts when it has the rod and hooks most bites.
-function aiFish(p, dt) {
-  if ((p.junk.aiT -= dt) > 0) return;
-  p.junk.aiT = 0.2;
-  const rod = JUNK[junkIndex('rod')], F = p.junk.fishing, skill = diff().aiSpeed;
-  if (!p.junk.rod) { if (p.cash >= ROD.price + 30 && Math.random() < 0.03) useJunk(p, rod); return; }
-  if (F.state === 'idle') { if (!junkProblem(p, rod) && Math.random() < 0.12) useJunk(p, rod); }
-  else if (F.state === 'bite') { if (Math.random() < skill * 0.6) useJunk(p, rod); }
-}
-function drawFishing(p) {
-  const F = p.junk.fishing, dir = p === left ? 1 : -1, tip = rodTip(p);
-  const bx0 = p.x + PADDLE.w / 2, by0 = p.y + 12;
-  const bend = F.state === 'hooked' ? (F.surge > 0 ? 14 + Math.sin(clock * 40) * 3 : 8) : 0;
-  // The rod, poking up out of the paddle
-  ctx.strokeStyle = '#d97706'; ctx.lineWidth = 3; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(bx0, by0); ctx.quadraticCurveTo(bx0 + dir * 2, tip.y + 6, tip.x, tip.y + bend); ctx.stroke();
-  ctx.lineCap = 'butt';
-  ctx.fillStyle = '#334155'; ctx.beginPath(); ctx.arc(bx0 + dir * 4, by0 - 4, 4, 0, Math.PI * 2); ctx.fill();
-  if (F.state === 'idle' || F.state === 'rest') return;
-  const ty = tip.y + bend;
-  let bx = F.bx, by = F.by, lift = 0;
-  if (F.state === 'cast') {
-    const u = 1 - F.t / 0.5;
-    bx = tip.x + (F.bx - tip.x) * u; by = ty + (F.by - ty) * u - Math.sin(u * Math.PI) * 90;
-  } else {
-    // A little fishing hole with ripples
-    ctx.fillStyle = 'rgba(14,116,144,0.35)'; ctx.beginPath(); ctx.ellipse(F.bx, F.by + 3, 30, 12, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = '#7dd3fc'; ctx.lineWidth = 1;
-    for (let k = 0; k < 2; k++) {
-      const r = (clock * 14 + k * 12) % 24;
-      ctx.globalAlpha = 1 - r / 24; ctx.beginPath(); ctx.ellipse(F.bx, F.by + 3, 6 + r, (6 + r) * 0.4, 0, 0, Math.PI * 2); ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-    if (F.state === 'hooked') {       // the fish's shadow, circling (fast while it thrashes)
-      const a = clock * (F.surge > 0 ? 9 : 3);
-      ctx.fillStyle = 'rgba(2,6,23,0.5)';
-      ctx.beginPath(); ctx.ellipse(F.bx + Math.cos(a) * 13, F.by + 4 + Math.sin(a) * 4, 8 + 7 * Math.min(1.2, F.fish.strength), 3.5, 0, 0, Math.PI * 2); ctx.fill();
-    }
-    lift = F.state === 'bite' ? 5 + Math.sin(clock * 40) * 2
-      : F.state === 'hooked' ? 3 + Math.sin(clock * (F.surge > 0 ? 50 : 12)) * 2
-      : F.nibble > 0 ? 3 : Math.sin(clock * 3);
-  }
-  // The line: slack while waiting, tight once something's on
-  ctx.strokeStyle = 'rgba(226,232,240,0.75)'; ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(tip.x, ty);
-  ctx.quadraticCurveTo((tip.x + bx) / 2, Math.max(ty, by) + (F.state === 'hooked' || F.state === 'cast' ? 0 : 30), bx, by + lift); ctx.stroke();
-  // The bobber
-  const r = F.state === 'bite' ? 4 : 6;
-  ctx.fillStyle = '#ef4444'; ctx.beginPath(); ctx.arc(bx, by + lift, r, Math.PI, 0); ctx.fill();
-  ctx.fillStyle = '#f8fafc'; ctx.beginPath(); ctx.arc(bx, by + lift, r, 0, Math.PI); ctx.fill();
-  if (F.state === 'bite') {
-    text('!', bx, by - 24, 24 + Math.sin(clock * 30) * 3, '#facc15', 900);
-    if (keyHint(p)) text(`${key1(p, 'junkUse')} to hook!`, bx, by + 24, 10, '#fde68a', 800);
-  }
-  if (F.state === 'hooked') {
-    const w = 70, x = F.bx - w / 2 + 12, y = F.by - 40;
-    ctx.fillStyle = 'rgba(15,23,42,0.8)'; roundRect(x - 30, y - 6, w + 36, 18, 6); ctx.fill();
-    text('REEL', x - 5, y + 3, 7, '#86efac', 800, 'right');
-    ctx.fillStyle = '#334155'; ctx.fillRect(x, y, w, 6);
-    ctx.fillStyle = F.surge > 0 ? '#f59e0b' : '#4ade80'; ctx.fillRect(x, y, w * Math.max(0, Math.min(1, F.progress)), 6);
-    text(F.surge > 0 ? 'THRASHING!' : 'Reeling in... guard your line!', F.bx, y - 14, F.surge > 0 ? 10 : 9, F.surge > 0 ? '#f87171' : '#bae6fd', 800);
-  }
-}
-// The catch, shown on a card for a few seconds
-function drawCatchCard(p) {
-  const c = p.junk && p.junk.card;
-  if (!c) return;
-  const a = Math.min(1, c.t / 0.4, (3.2 - c.t) / 0.2);
-  const w = 210, h = 118, x = p === left ? 64 : W - 64 - w, y = (stimsOn ? 118 : 8) + 58;
-  ctx.globalAlpha = Math.max(0, a);
-  ctx.fillStyle = 'rgba(8,47,73,0.94)'; roundRect(x, y, w, h, 12); ctx.fill();
-  ctx.strokeStyle = c.record ? '#facc15' : '#38bdf8'; ctx.lineWidth = 2; ctx.stroke();
-  text(c.record ? '★ NEW RECORD! ★' : c.f.kind === 'boot' ? 'YOU CAUGHT... AN OLD BOOT' : 'YOU CAUGHT', x + w / 2, y + 14, 10, c.record ? '#facc15' : '#7dd3fc', 900);
-  drawFish(c.f, x + w / 2, y + 48, 70 + 30 * c.frac, p === left ? 1 : -1);
-  text(c.f.name, x + w / 2, y + 82, 15, '#f8fafc', 900);
-  text(`${fmtLbs(c.lbs)}  ·  $${c.value}`, x + w / 2, y + 100, 12, '#4ade80', 800);
-  ctx.globalAlpha = 1;
-}
 // Draws a fish (or a boot) facing right (dir -1: left), about s pixels long
 function drawFish(f, cx, cy, s, dir = 1) {
   ctx.save(); ctx.translate(cx, cy); ctx.scale(dir, 1);
@@ -3714,7 +3538,8 @@ function drawMenu() {
   optionBox('Stimulants', 0, menuIndex === 5, '#ef4444', stimsOn ? 'On' : 'Off', b[5].box);
   optionBox('Scrap Heap', 0, menuIndex === 6, '#d97706', junkOn ? 'On' : 'Off', b[6].box);
   optionBox('Control Hints', 0, menuIndex === 7, '#38bdf8', hintsOn ? 'On' : 'Off', b[7].box);
-  optionBox('Spell Book', 455, menuIndex === 8, '#c084fc', 'Controls, spells, stimulants, money, junk, fishing');
+  optionBox('Spell Book', 455, menuIndex === 8, '#c084fc', 'Every rule and key', b[8].box);
+  optionBox('Tutorial', 455, menuIndex === 9, '#38bdf8', 'Learn it step by step', b[9].box);
   if (hintsOn) {
     text(touchMode ? 'Tap to choose' : 'Click, or use the arrow keys and Enter', W / 2, 525, 16, COLORS.text, 500);
     if (!touchMode) text('In a match: Esc pause  ·  M mute  ·  every key is in the Spell Book', W / 2, 550, 14, COLORS.dim, 500);
@@ -3893,7 +3718,8 @@ function drawMoneyBook() {
   ]);
   section('SPENDING', [
     `Cure $${CURE.price}  ·  Court $${COURT.fee}  ·  Bribes $${COURT.bribe}  ·  Rehab $${CRACK.rehabPrice}`,
-    `Scrap Heap: Spring $${SPRING.price}  ·  Magnet $${MAGNET.price}  ·  Rod $${ROD.price}`,
+    `Scrap Heap: Spring $${SPRING.price}  ·  Magnet $${MAGNET.price}`,
+    `Fishing trips are free: fish sell for cash.`,
   ]);
 }
 
@@ -3905,8 +3731,8 @@ const BOOK_SECTIONS = [
   { name: 'Mini-games', color: '#facc15', blurb: 'When spells collide', icon: (x, y) => drawMiniDial(x, y), draw: () => drawMinigameBook() },
   { name: 'Stimulants', color: '#ef4444', blurb: 'Chem, Dose and overdoses', icon: (x, y) => STIMULANTS[0].icon(x, y, 54), draw: () => drawStimBook() },
   { name: 'Money', color: '#4ade80', blurb: 'Shows, prizes, court, blackjack', icon: (x, y) => text('$', x, y + 4, 54, '#4ade80', 900), draw: () => drawMoneyBook() },
-  { name: 'Scrap Heap', color: '#d97706', blurb: 'Junk you buy with cash', icon: (x, y) => { JUNK[0].icon(x - 18, y - 12, 30); JUNK[1].icon(x + 16, y - 10, 30); JUNK[2].icon(x, y + 16, 30); }, draw: () => drawJunkBook() },
-  { name: 'Fishing', color: '#0ea5e9', blurb: 'Every fish, and your records', icon: (x, y) => drawFish(FISH[3], x, y, 64), draw: () => drawFishBook() },
+  { name: 'Scrap Heap', color: '#d97706', blurb: 'Junk you buy with cash', icon: (x, y) => { JUNK[0].icon(x - 14, y - 10, 34); JUNK[1].icon(x + 12, y + 12, 34); }, draw: () => drawJunkBook() },
+  { name: 'Fishing', color: '#0ea5e9', blurb: 'Fishing trips and your records', icon: (x, y) => drawFish(FISH[3], x, y, 64), draw: () => drawFishBook() },
 ];
 const BOOK_PAGES = BOOK_SECTIONS.length + 1;
 function bookButtons() {
@@ -3984,12 +3810,11 @@ function drawJunkBook() {
   section('HOW JUNK WORKS', [
     'Junk costs cash, not mana or Chem, so it works alongside spells and stimulants.',
     ...JUNK.map(j => j.rule),
-    'Your junk sits in a row of buttons under your top panel. Click or tap it to buy and use it.',
+    'Your junk sits in a column of buttons in your bottom corner. Click or tap one to buy and use it.',
   ]);
   section('CONTROLS', [
     `Left: ${key1(left, 'junkNext')} picks a piece (it gets a gold outline), ${key1(left, 'junkUse')} uses it. Right: ${key1(right, 'junkNext')} picks, ${key1(right, 'junkUse')} uses.`,
-    'When a fish bites, your rod is picked for you, so the use key hooks it straight away.',
-    'The CPU shops at the scrap heap too, and it fishes.',
+    'The CPU shops at the scrap heap too.',
   ]);
 }
 
@@ -4053,9 +3878,10 @@ function drawFishBook() {
     drawFish(f, x + 36, y, f.kind === 'boot' ? 40 : 46);
     const chance = f.rarity / total * 100;
     text(f.name, cols[0], y - 6, 13, '#f1f5f9', 800, 'left');
-    text(chance < 2 ? 'very rare' : chance < 6 ? 'rare' : chance < 12 ? 'common' : 'very common', cols[0], y + 9, 10, '#94a3b8', 600, 'left');
+    const where = f.power < 0.75 ? 'shallows' : f.power > 0.85 ? 'deep water' : 'anywhere';
+    text(`${chance < 2 ? 'very rare' : chance < 6 ? 'rare' : chance < 12 ? 'common' : 'very common'}  ·  ${where}`, cols[0], y + 9, 10, '#94a3b8', 600, 'left');
     text(`${f.lbs[0]} – ${f.lbs[1]} lbs`, cols[1], y, 12, COLORS.text, 600, 'left');
-    text(f.perLb ? `$${+(f.perLb * ROD.pay).toFixed(1)}` : `$${ROD.boot} flat`, cols[2], y, 12, '#4ade80', 700, 'left');
+    text(f.perLb ? `$${+(f.perLb * TRIP.pay).toFixed(1)}` : `$${TRIP.boot} flat`, cols[2], y, 12, '#4ade80', 700, 'left');
     text('●'.repeat(Math.max(1, Math.round(f.power * 3))), cols[3], y, 10, '#f87171', 800, 'left');
     const best = fishRecords[f.id];
     text(best ? fmtLbs(best) : '—', cols[4], y, 12, best ? '#facc15' : '#475569', 800, 'right');
@@ -4066,13 +3892,12 @@ function drawFishBook() {
   let y = top + 22;
   text('HOW TO FISH', rx + 16, y, 14, '#38bdf8', 800, 'left'); y += 22;
   for (const r of [
-    `Buy the rod ($${ROD.price}) from the scrap heap. It's yours for the match, with one cast every ${ROD.cooldown}s.`,
-    'Use it to cast. The bobber lands in your own half, level with your paddle.',
-    `Wait. Little twitches are nibbles: don't strike. When it dives with a "!", you have ${ROD.bite}s to hook it.`,
-    'Hooked it? The reel winds it in by itself. The green bar shows how close it is.',
-    'Big fish take longer, and when one thrashes the reel stalls for a moment.',
-    'Until it lands, keep the ball away: if the ball hits your bobber it scares the fish or cuts the line.',
-    'Fish sell by the pound. Bigger ones of a kind are rarer and fight longer.',
+    `Pause the match and choose Go Fishing. Both players fish at once for ${TRIP.time}s. After a trip, the fish need ${TRIP.every} more points to come back.`,
+    'Press your action key (E / Space, or I / Enter on the right) to start the power meter, and again to cast. Cast far for deep water and big fish, short for the shallows.',
+    `Wait. Little twitches are nibbles: strike early and the fish swims off. When the bobber dives with a "!", you have ${TRIP.bite}s to strike.`,
+    'Then hold the action key to reel. Green is how close the fish is, red is line tension. Let go to let the tension ease.',
+    'When the fish thrashes, let go! Reeling then barely helps and the tension shoots up. Full tension snaps the line, and slack for too long lets it get away.',
+    'Fish sell by the pound. Bigger ones of a kind are rarer and fight harder.',
   ]) { text('•', rx + 16, y, 12, '#38bdf8', 800, 'left'); y = wrapText(r, rx + 28, y, rw - 40, 15, 12, COLORS.text) + 5; }
 }
 
@@ -4140,7 +3965,12 @@ function drawPaused() {
   text('Paused', W / 2, H / 2 - 100, 56, COLORS.text, 800);
   optionBox('Resume', H / 2 - 20, selIndex === 0, COLORS.left);
   optionBox('Blackjack', H / 2 + 52, selIndex === 1, '#4ade80', `Gamble your cash against ${vsAI ? 'the CPU' : 'each other'}`);
-  optionBox('Quit to menu', H / 2 + 124, selIndex === 2, COLORS.left);
+  const wait = tripWait();
+  ctx.globalAlpha = wait ? 0.5 : 1;
+  optionBox('Go Fishing', H / 2 + 124, selIndex === 2, '#38bdf8',
+    wait ? `The fish come back in ${wait} more point${wait === 1 ? '' : 's'}` : `Both players fish for ${TRIP.time}s and sell the catch`);
+  ctx.globalAlpha = 1;
+  optionBox('Quit to menu', H / 2 + 196, selIndex === 3, COLORS.left);
 }
 
 // ---------------- BLACKJACK ----------------
@@ -4307,6 +4137,494 @@ function drawBlackjack() {
   }
 }
 
+// ---------------- TUTORIAL ----------------
+// A practice match against an easy CPU that can't use spells, stimulants or junk, and that
+// nobody can win. Each step switches on what it teaches, explains it in a panel at the top,
+// and moves on once you've done it (or click Continue on steps that only explain).
+// A step: title, text(), goal (an event counted by tutNote) and need, or no goal (Continue).
+//   setup()   runs when the step starts;  noBall: the ball waits in the middle.
+const K = a => key1(left, a);
+const TUTORIAL = [
+  { title: 'Welcome to WiffWaff', noBall: true,
+    text: () => `You're the blue paddle on the left; the CPU is pink, on the right. This tutorial starts with the very basics and adds one thing at a time. Skip any step, or leave whenever you like.` },
+  { title: 'Moving', noBall: true, goal: 'move', need: 6,
+    text: () => touchMode ? 'Drag anywhere on the screen: your paddle follows your finger up and down. Move it up and down a few times.'
+                          : 'Hold W to move up and S to move down (↑ and ↓ work too). Move up and down a few times.' },
+  { title: 'Returning the ball', goal: 'return', need: 3,
+    text: () => 'Get your paddle in the ball\'s way to send it back. It speeds up a little with every return. Return the ball 3 times.' },
+  { title: 'Scoring', goal: 'score', need: 1,
+    text: () => `Get the ball past the CPU's paddle to score a point. In a real match, the first to ${WIN_SCORE} wins (${WIN_SCORE_DOUBLE} in Double Trouble). Score a point.` },
+  { title: 'Angles', goal: 'edge', need: 2,
+    text: () => 'Where the ball meets your paddle sets its angle: the middle sends it straight back, the ends send it off steeply. Hit the ball with an end of your paddle twice.' },
+  { title: 'Spells and mana',
+    setup() { spellsOn = true; resetCaster(left); left.mana = Math.min(MANA.max, 40); },
+    text: () => `Spells are on: your spell panel is bottom left. The blue bar is mana (up to ${MANA.max}). It refills slowly, and every return earns more. Edge hits earn extra, and Flow (returns in a row) multiplies it all.` },
+  { title: 'Casting', goal: 'cast', need: 2,
+    setup() { left.mana = MANA.max; },
+    text: () => touchMode ? 'Tap a spell in your panel to cast it. Each has a cost and a cooldown. Cast 2 spells.'
+                          : `Choose a spell with ${K('spellPrev')} / ${K('spellNext')} and cast it with ${K('cast')} (or click it). Each has a cost and a cooldown. Cast 2 spells.` },
+  { title: 'Heat and Burnout',
+    text: () => `Every cast builds Heat (the orange bar), which makes spells cost more until it cools. Let it reach ${MANA.burnoutAt} and you Burn Out: no casting and no mana for ${MANA.burnoutTime}s. Pace yourself.` },
+  { title: 'Mini-games',
+    text: () => 'When spells collide (two Ice Walls, a Gun against a Gun...), the match stops for a mini-game: a bow-drill race, a quick-draw shootout, and more. Each one explains itself with a title card. The Spell Book lists them all.' },
+  { title: 'Stimulants', goal: 'stim', need: 1,
+    setup() { stimsOn = true; resetStims(left); left.chem = CHEM.max; },
+    text: () => touchMode ? 'Stimulants are a second system, top left, paid for with Chem (it builds with every return). Tap one to pick it, tap again to use it. Use one now.'
+                          : `Stimulants are a second system, top left, paid for with Chem (it builds with every return). ${K('stimNext')} picks one, ${K('stimUse')} uses it. Watch your Dose: too much and you overdose. Use one now.` },
+  { title: 'Money',
+    setup() { left.cash = Math.max(left.cash, 120); },
+    text: () => `Cash (the green box, top left) comes from scoring ($${PRIZE_MONEY} a point) and from showy spells. Spend it on the Cure, on taking the CPU's last point to court (${touchMode ? 'the gavel' : K('court')}, then bribe the judge), and at the scrap heap.` },
+  { title: 'The scrap heap', goal: 'junk', need: 1,
+    setup() { junkOn = true; resetJunk(left); left.cash = Math.max(left.cash, 120); },
+    text: () => touchMode ? 'Junk is bought with cash: your buttons are bottom left. The Spring speeds up your flat returns; the Magnet pulls the ball to you. Tap one to use it.'
+                          : `Junk is bought with cash: your buttons are bottom left. The Spring speeds up your flat returns; the Magnet pulls the ball to you. ${K('junkNext')} picks, ${K('junkUse')} uses. Try one.` },
+  { title: 'The pause menu', goal: 'pause', need: 1,
+    text: () => `Press ${touchMode ? 'the ‖ button' : 'Esc'} to pause. The pause menu has Blackjack (bet cash against your opponent) and Go Fishing (both players fish for cash). Open it, then Resume.` },
+  { title: 'You\'re ready!', noBall: true,
+    text: () => 'That\'s everything. Turn spells, stimulants and the scrap heap on or off from the main menu, and look anything up in the Spell Book (the Controls page lists every key). Have fun!' },
+];
+function startTutorial() {
+  tut = { saved: { spellsOn, stimsOn, junkOn, doubleTrouble, diffIndex }, i: 0 };
+  vsAI = true; diffIndex = 0; doubleTrouble = false;
+  startMatch();                                   // (saveSettings is off while tut is set)
+  spellsOn = stimsOn = junkOn = false;
+  tutGo(0);
+}
+function tutGo(i) {
+  if (i >= TUTORIAL.length) { endTutorial(); return; }
+  Object.assign(tut, { i, step: TUTORIAL[i], n: 0, done: 0, moved: 0, lastY: left.y, paused: false });
+  if (tut.step.setup) tut.step.setup();
+  tone(660, 0.06, 'triangle', 0.04); tone(990, 0.08, 'triangle', 0.04, 0.06);
+}
+function endTutorial() {
+  const s = tut.saved;
+  tut = null;
+  ({ spellsOn, stimsOn, junkOn, doubleTrouble, diffIndex } = s);
+  mode = 'menu'; menuIndex = 9; tick();
+}
+// Something happened that a step might be waiting for
+function tutNote(ev) {
+  if (!tut || tut.done > 0 || tut.step.goal !== ev) return;
+  if (++tut.n >= tut.step.need) {
+    tut.done = 1.4;
+    [523, 659, 784].forEach((f, i) => tone(f, 0.1, 'triangle', 0.05, i * 0.08));
+  }
+}
+function tutUpdate(dt) {
+  if (mode === 'menu' || mode === 'over' || mode === 'difficulty' || mode === 'book') { endTutorial(); return; }
+  const st = tut.step;
+  if (st.goal === 'pause') {
+    if (mode === 'paused') tut.paused = true;
+    else if (mode === 'play' && tut.paused) tutNote('pause');
+  }
+  if (mode !== 'play') return;
+  if (st.noBall) for (const b of balls) { b.state = 'serve'; b.serveTimer = 1; b.x = W / 2; b.y = b.homeY; b.trail.length = 0; }
+  if (st.goal === 'move') {
+    tut.moved += Math.abs(left.y - tut.lastY);
+    while (tut.moved >= 100 && tut.done <= 0) { tut.moved -= 100; tutNote('move'); }
+  }
+  tut.lastY = left.y;
+  if (tut.done > 0 && (tut.done -= dt) <= 0) tutGo(tut.i + 1);
+}
+// Enter/Space continue the explaining steps (and only those: elsewhere they're your keys)
+function tutKey(k) {
+  if (!tut.step.goal && (k === 'Enter' || k === ' ')) { tutGo(tut.i + 1); return true; }
+  return false;
+}
+const TUT_BOX = { x: W / 2 - 200, y: 134, w: 400, h: 132 };
+function tutButtons() {
+  if (!tut) return [];
+  const b = TUT_BOX, list = [
+    { id: 'tutExit', box: { x: b.x + 10, y: b.y + b.h - 32, w: 70, h: 24 }, hover: () => {}, click: endTutorial },
+  ];
+  if (tut.step.goal) list.push({ id: 'tutSkip', box: { x: b.x + b.w - 90, y: b.y + b.h - 32, w: 80, h: 24 }, hover: () => {}, click: () => tutGo(tut.i + 1) });
+  else list.push({ id: 'tutNext', box: { x: b.x + b.w - 150, y: b.y + b.h - 34, w: 140, h: 28 }, hover: () => {}, click: () => tutGo(tut.i + 1) });
+  return list;
+}
+function drawTutorial() {
+  const b = TUT_BOX, st = tut.step;
+  ctx.fillStyle = 'rgba(15,23,42,0.9)'; roundRect(b.x, b.y, b.w, b.h, 12); ctx.fill();
+  ctx.strokeStyle = tut.done > 0 ? '#4ade80' : '#38bdf8'; ctx.lineWidth = 2; ctx.stroke();
+  text(`TUTORIAL  ${tut.i + 1} / ${TUTORIAL.length}`, b.x + 14, b.y + 15, 10, '#7dd3fc', 800, 'left');
+  text(st.title, b.x + 14, b.y + 34, 17, COLORS.text, 900, 'left');
+  if (tut.done > 0) {
+    text('✓  Nice!', b.x + b.w / 2, b.y + 76, 30, '#4ade80', 900);
+  } else {
+    wrapText(st.text(), b.x + 14, b.y + 56, b.w - 28, 15, 12, '#cbd5e1', 600);
+    if (st.goal) {
+      // Progress pips
+      for (let i = 0; i < st.need; i++) {
+        ctx.fillStyle = i < tut.n ? '#4ade80' : 'rgba(148,163,184,0.3)';
+        circle(b.x + b.w - 20 - (st.need - 1 - i) * 14, b.y + 20, 5); ctx.fill();
+      }
+    }
+  }
+  for (const btn of tutButtons()) {
+    if (btn.id === 'tutNext') {
+      const hov = mouseOver === 'tutNext';
+      ctx.fillStyle = hov ? '#0369a1' : '#075985'; roundRect(btn.box.x, btn.box.y, btn.box.w, btn.box.h, 8); ctx.fill();
+      text(touchMode ? 'Continue ›' : 'Continue (Enter) ›', btn.box.x + btn.box.w / 2, btn.box.y + btn.box.h / 2, 12, '#f0f9ff', 800);
+    } else {
+      const hov = mouseOver === btn.id;
+      ctx.fillStyle = hov ? 'rgba(148,163,184,0.2)' : 'rgba(148,163,184,0.06)'; roundRect(btn.box.x, btn.box.y, btn.box.w, btn.box.h, 6); ctx.fill();
+      text(btn.id === 'tutExit' ? 'Exit' : 'Skip step ›', btn.box.x + btn.box.w / 2, btn.box.y + btn.box.h / 2, 11, '#94a3b8', 700);
+    }
+  }
+}
+
+// ---------------- FISHING TRIP ----------------
+// From the pause menu, like Blackjack: the match stops and both players fish side by side off
+// two jetties for TRIP.time seconds (in 1 player the CPU fishes the right-hand one). Each catch
+// sells for cash on the spot. Then the fish need TRIP.every more points before the next fishTrip.
+// Each angler: ready -> aim (power meter) -> fly -> wait (nibbles) -> bite -> fight -> ready.
+const TRIP = {
+  time: 40, every: 3,          // seconds per fishTrip; points that must be played before the next one
+  pay: 3, boot: 5,             // every fish's $/lb is multiplied by pay; an Old Boot fetches boot
+  wait: [2, 6], bite: 0.9,     // seconds before a bite [min, max]; seconds you have to strike
+  meter: 1.3,                  // power-meter sweeps a second
+  water: 300,                  // y of the lake's surface
+};
+let fishTrip = null;
+let lastTripAt = null;         // points played when the last fishTrip started (null: none yet this match)
+const pointsPlayed = () => left.score + right.score;
+const tripWait = () => lastTripAt === null ? 0 : Math.max(0, TRIP.every - (pointsPlayed() - lastTripAt));
+const tripHeld = new Map();    // touch id (or 'mouse') -> player holding the reel
+const dockX = p => p === left ? 62 : W - 62;
+const tripDir = p => p === left ? 1 : -1;
+// The lake bed: shallow by the jetties, deepest in the middle
+const bedY = x => TRIP.water + 50 + 230 * Math.sin(Math.min(1, Math.min(x, W - x) / (W / 2)) * Math.PI / 2);
+const rnd = (a, b) => a + Math.random() * (b - a);
+function openTrip() {
+  if (tripWait() > 0) { tone(140, 0.12, 'square', 0.04); return; }
+  lastTripAt = pointsPlayed();
+  const angler = p => ({ p, state: 'ready', t: 0, power: 0, pdir: 1, catches: [], earned: 0, msg: '', msgT: 0, card: null, splash: 0, ai: rnd(0.5, 1.2) });
+  const school = [];
+  for (let i = 0; i < 12; i++) {
+    const x = rnd(140, W - 140);
+    school.push({ f: FISH[1 + Math.floor(Math.random() * (FISH.length - 1))], x, y: rnd(TRIP.water + 30, bedY(x) - 20), vx: rnd(14, 40) * (Math.random() < 0.5 ? -1 : 1), s: rnd(26, 60) });
+  }
+  fishTrip = { t: TRIP.time, over: false, anglers: new Map([[left, angler(left)], [right, angler(right)]]), school };
+  tripHeld.clear();
+  mode = 'fishing'; selIndex = 0;
+  [392, 523, 659].forEach((f, i) => tone(f, 0.1, 'triangle', 0.04, i * 0.08));
+}
+function leaveTrip() { fishTrip = null; tripHeld.clear(); mode = 'paused'; selIndex = 0; tick(); }
+function tripSay(A, msg, color) { A.msg = msg; A.msgColor = color; A.msgT = 1.6; }
+const tripHolding = A => vsAI && A.p === right ? !!A.aiHold : holding(A.p, 'act') || [...tripHeld.values()].includes(A.p);
+// The action key / a tap: start the meter, cast, or strike.
+function tripPress(p) {
+  if (!fishTrip || fishTrip.over) return;
+  const A = fishTrip.anglers.get(p);
+  if (A.state === 'ready') {
+    if (fishTrip.t <= 0) return;
+    A.state = 'aim'; A.power = 0; A.pdir = 1; tone(660, 0.04, 'triangle', 0.03);
+  } else if (A.state === 'aim') {
+    const dir = tripDir(p);
+    Object.assign(A, { state: 'fly', t: 0.6, depth: A.power, bx: dockX(p) + dir * (100 + A.power * 300),
+      wait: rnd(TRIP.wait[0], TRIP.wait[1]), nibble: 0, nibbleT: rnd(0.6, 1.6) });
+    tone(900, 0.12, 'sine', 0.03); tone(450, 0.2, 'sine', 0.03, 0.1);
+  } else if (A.state === 'wait') {
+    tripSay(A, 'Too early! It swam off', '#94a3b8'); A.state = 'ready'; tone(200, 0.1, 'square', 0.03);
+  } else if (A.state === 'bite') {
+    Object.assign(A, { state: 'fight', fish: rollFish(A.depth), progress: 0.25, tension: 0, surge: 0, surgeT: rnd(1, 2.5) });
+    tripSay(A, 'FISH ON!', '#38bdf8');
+    tone(300, 0.08, 'square', 0.04); tone(600, 0.1, 'square', 0.04, 0.06);
+  }
+}
+function updateFishTrip(dt) {
+  if (!fishTrip) return;
+  for (const f of fishTrip.school) {
+    f.x += f.vx * dt;
+    if (f.x < 120 || f.x > W - 120) f.vx = -f.vx;
+    f.y = Math.min(f.y, bedY(f.x) - 16);
+  }
+  if (fishTrip.over) return;
+  fishTrip.t = Math.max(0, fishTrip.t - dt);
+  for (const A of fishTrip.anglers.values()) {
+    if (vsAI && A.p === right) aiAngler(A, dt);
+    updateAngler(A, dt);
+  }
+  // Time's up once nobody has a fish on the line
+  if (fishTrip.t <= 0 && ![...trip.anglers.values()].some(A => A.state === 'fight')) {
+    fishTrip.over = true; selIndex = 0;
+    [659, 523, 392, 523].forEach((f, i) => tone(f, 0.12, 'triangle', 0.04, i * 0.1));
+  }
+}
+function updateAngler(A, dt) {
+  A.msgT = Math.max(0, A.msgT - dt); A.splash = Math.max(0, A.splash - dt);
+  if (A.card && (A.card.t -= dt) <= 0) A.card = null;
+  const timeUp = fishTrip.t <= 0;
+  if (A.state === 'aim') {
+    A.power += A.pdir * TRIP.meter * dt;
+    if (A.power >= 1) { A.power = 1; A.pdir = -1; } else if (A.power <= 0) { A.power = 0; A.pdir = 1; }
+    if (timeUp) A.state = 'ready';
+  } else if (A.state === 'fly') {
+    if ((A.t -= dt) <= 0) { A.state = 'wait'; A.splash = 0.6; tone(180, 0.12, 'sine', 0.04); }
+  } else if (A.state === 'wait') {
+    if (timeUp) { A.state = 'ready'; return; }
+    A.nibble = Math.max(0, A.nibble - dt);
+    if ((A.nibbleT -= dt) <= 0) { A.nibble = 0.22; A.nibbleT = rnd(0.7, 2); tone(760, 0.03, 'sine', 0.015); }
+    if ((A.wait -= dt) <= 0) {
+      A.state = 'bite'; A.t = TRIP.bite; A.splash = 0.4;
+      A.react = 0.15 + Math.random() * (1.3 - diff().aiSpeed);     // the CPU's reaction time
+      tone(880, 0.06, 'square', 0.05); tone(1320, 0.08, 'square', 0.05, 0.07);
+    }
+  } else if (A.state === 'bite') {
+    if (timeUp) { A.state = 'ready'; return; }
+    if ((A.t -= dt) <= 0) { tripSay(A, 'Missed it!', '#94a3b8'); A.state = 'wait'; A.wait = rnd(TRIP.wait[0], TRIP.wait[1]); }
+  } else if (A.state === 'fight') {
+    const s = A.fish.strength;
+    A.surge = Math.max(0, A.surge - dt);
+    if ((A.surgeT -= dt) <= 0) {
+      A.surge = 0.5 + Math.random() * 0.5 * s;
+      A.surgeT = A.surge + 1.5 + Math.random() * 2 / s;
+      A.surgeSeen = Math.random() < diff().aiSpeed;                 // does the CPU notice?
+      tone(120, 0.25, 'sawtooth', 0.03);
+    }
+    const surging = A.surge > 0;
+    A.reeling = tripHolding(A);
+    if (A.reeling) {
+      A.progress += 0.32 / (0.5 + s) * (surging ? 0.2 : 1) * dt;
+      A.tension += (0.15 + 0.2 * s) * (surging ? 3.5 : 1) * dt;
+      if ((A.clickT = (A.clickT || 0) - dt) <= 0) { A.clickT = 0.08; tone(1100 + Math.random() * 300, 0.015, 'square', 0.008); }
+    } else {
+      A.tension = Math.max(0, A.tension - 0.7 * dt);
+      A.progress -= (0.04 + 0.05 * s) * dt;
+    }
+    if (surging) A.tension += 0.1 * s * dt;
+    if (A.tension >= 1) { tripSay(A, 'SNAP! The line broke', '#f87171'); A.state = 'ready'; tone(200, 0.15, 'sawtooth', 0.05); tone(90, 0.3, 'sawtooth', 0.04, 0.05); }
+    else if (A.progress <= 0) { tripSay(A, 'It got away...', '#94a3b8'); A.state = 'ready'; }
+    else if (A.progress >= 1) landTripFish(A);
+  }
+}
+function landTripFish(A) {
+  const c = A.fish;
+  A.p.cash += c.value; A.earned += c.value;
+  A.catches.push(c);
+  A.card = { ...c, record: saveFishRecord(c), t: 2.4 };
+  A.state = 'ready'; A.splash = 0.5;
+  [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.09, 'triangle', 0.05, i * 0.07));
+}
+// The CPU angler: casts at a random power, strikes after a reaction time, reels while the line is slack.
+function aiAngler(A, dt) {
+  const skill = diff().aiSpeed;
+  A.aiHold = false;
+  if (A.state === 'ready') { if ((A.ai -= dt) <= 0) { A.ai = rnd(0.4, 1.2); A.aim = rnd(0.3, 1); tripPress(A.p); } }
+  else if (A.state === 'aim') { if (Math.abs(A.power - A.aim) < 0.03) tripPress(A.p); }
+  else if (A.state === 'bite') { if ((A.react -= dt) <= 0) tripPress(A.p); }
+  else if (A.state === 'fight') A.aiHold = A.tension < 0.45 + 0.4 * skill && !(A.surge > 0 && A.surgeSeen);
+}
+function tripKey(k) {
+  if (k === 'Escape' || (vsAI && k === 'p')) { leaveTrip(); return; }
+  for (const p of vsAI ? [left] : [left, right]) {
+    if (!isKey(p, 'act', k)) continue;
+    if (fishTrip.over) leaveTrip(); else tripPress(p);
+    return;
+  }
+}
+function tripButtons() {
+  const list = [{ id: 'tripBack', box: { x: 24, y: 24, w: 170, h: 40 }, hover: () => {}, click: leaveTrip }];
+  if (fishTrip && fishTrip.over) list.push({ id: 'tripDone', box: { x: W / 2 - 120, y: 500, w: 240, h: 50 }, hover: () => {}, click: leaveTrip });
+  return list;
+}
+// Clicking or tapping your half of the lake is your action button (hold it to reel).
+function tripPointer(id, x) {
+  const p = touchOwner(x);
+  if (vsAI && p !== left) return;
+  if (fishTrip && fishTrip.over) return;
+  tripPress(p); tripHeld.set(id, p);
+}
+canvas.addEventListener('mousedown', e => {
+  if (mode !== 'fishing') return;
+  const pt = canvasPoint(e);
+  if (!buttonAt(pt.x, pt.y)) tripPointer('mouse', pt.x);
+});
+addEventListener('mouseup', () => tripHeld.delete('mouse'));
+
+function drawFishTrip() {
+  const wy = TRIP.water;
+  // Night sky, moon and hills
+  let g = ctx.createLinearGradient(0, 0, 0, wy);
+  g.addColorStop(0, '#070b1f'); g.addColorStop(1, '#1e3a5f');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, wy);
+  ctx.fillStyle = 'rgba(254,243,199,0.12)'; circle(W / 2 + 230, 92, 46); ctx.fill();
+  ctx.fillStyle = '#fef3c7'; circle(W / 2 + 230, 92, 26); ctx.fill();
+  ctx.fillStyle = '#0f1d33';
+  ctx.beginPath(); ctx.moveTo(0, wy);
+  for (let x = 0; x <= W; x += 40) ctx.lineTo(x, wy - 40 - 30 * Math.sin(x * 0.011) - 18 * Math.sin(x * 0.029 + 1));
+  ctx.lineTo(W, wy); ctx.closePath(); ctx.fill();
+  // Water, lake bed and the moon's reflection
+  g = ctx.createLinearGradient(0, wy, 0, H);
+  g.addColorStop(0, '#0e5a7e'); g.addColorStop(1, '#062538');
+  ctx.fillStyle = g; ctx.fillRect(0, wy, W, H - wy);
+  ctx.fillStyle = 'rgba(254,243,199,0.18)';
+  for (let i = 0; i < 6; i++) ctx.fillRect(W / 2 + 230 - 30 + Math.sin(clock * 2 + i) * 8, wy + 6 + i * 9, 60 - i * 8, 2);
+  // The school, drifting about
+  ctx.globalAlpha = 0.2;
+  for (const f of fishTrip.school) drawFish(f.f, f.x, f.y, f.s, f.vx > 0 ? 1 : -1);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#3b2a1a';
+  ctx.beginPath(); ctx.moveTo(0, H);
+  for (let x = 0; x <= W; x += 16) ctx.lineTo(x, bedY(x));
+  ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(186,230,253,0.25)'; ctx.lineWidth = 1;
+  for (let i = 0; i < 14; i++) { const x = (i * 83 + clock * 12) % W; line(x, wy + 3, x + 22, wy + 3); }
+
+  for (const A of fishTrip.anglers.values()) drawAngler(A);
+
+  // Header: title, clock, and each player's haul
+  ctx.shadowColor = 'rgba(0,0,0,0.7)'; ctx.shadowBlur = 8;
+  text('FISHING TRIP', W / 2, 34, 28, '#7dd3fc', 900);
+  const secs = Math.ceil(fishTrip.t);
+  text(fishTrip.over ? 'Time!' : fishTrip.t > 0 ? `${secs}s` : 'LAST FISH!', W / 2, 72, fishTrip.t > 0 && secs <= 5 ? 30 : 24, fishTrip.t > 0 && secs > 5 ? '#e2e8f0' : '#fca5a5', 900);
+  ctx.shadowBlur = 0;
+  for (const A of fishTrip.anglers.values()) {
+    const x = A.p === left ? 210 : W - 210, al = A.p === left ? 'left' : 'right';
+    text(`${playerName(A.p)}`, x, 34, 15, A.p.color, 900, al);
+    text(`${A.catches.length} fish  ·  +$${A.earned}  ·  cash $${A.p.cash}`, x, 54, 12, '#bae6fd', 700, al);
+  }
+  drawSmallButton('tripBack', tripButtons()[0].box, fishTrip.over ? '‹  Back' : '‹  Stop fishing');
+  if (fishTrip.over) drawTripResults();
+}
+function drawAngler(A) {
+  const p = A.p, dir = tripDir(p), wy = TRIP.water, x0 = dockX(p);
+  // The jetty
+  ctx.fillStyle = '#5b3a1e';
+  const jx = p === left ? 0 : W - 130;
+  ctx.fillRect(jx, wy - 14, 130, 12);
+  for (let i = 0; i < 3; i++) ctx.fillRect(jx + 18 + i * 44, wy - 2, 8, bedY(jx + 22 + i * 44) - wy + 4);
+  ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.lineWidth = 1;
+  for (let i = 1; i < 6; i++) line(jx + i * 22, wy - 14, jx + i * 22, wy - 2);
+  // The angler: a simple figure in the player's colour
+  const fy = wy - 14;
+  ctx.fillStyle = p.color;
+  roundRect(x0 - 9, fy - 46, 18, 34, 8); ctx.fill();
+  circle(x0, fy - 56, 9); ctx.fill();
+  ctx.fillStyle = '#1e293b'; ctx.fillRect(x0 - 8, fy - 14, 6, 14); ctx.fillRect(x0 + 2, fy - 14, 6, 14);
+  ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.ellipse(x0, fy - 64, 13, 4, 0, 0, Math.PI * 2); ctx.fill();   // hat brim
+  ctx.fillRect(x0 - 7, fy - 72, 14, 8);
+  // The rod (bends while a fish pulls)
+  const fighting = A.state === 'fight';
+  const bend = fighting ? 10 + 18 * Math.min(1, A.tension) + (A.surge > 0 ? Math.sin(clock * 40) * 3 : 0) : 0;
+  const hx = x0 + dir * 8, hy = fy - 34, tx = x0 + dir * 62, ty = fy - 92 + bend;
+  ctx.strokeStyle = '#d97706'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(hx, hy); ctx.quadraticCurveTo(x0 + dir * 30, fy - 90, tx, ty); ctx.stroke();
+  ctx.lineCap = 'butt';
+  ctx.fillStyle = '#334155'; circle(hx + dir * 4, hy - 2, 4); ctx.fill();
+
+  // Power meter while aiming: shallows near, deep water far
+  if (A.state === 'aim') {
+    const mx = p === left ? 150 : W - 150 - 240, my = wy - 120, w = 240;
+    ctx.fillStyle = 'rgba(15,23,42,0.85)'; roundRect(mx - 8, my - 22, w + 16, 46, 8); ctx.fill();
+    g2(mx, my, w, p === right);
+    const px = p === left ? mx + A.power * w : mx + w - A.power * w;
+    ctx.fillStyle = '#fff'; ctx.fillRect(px - 2, my - 4, 4, 22);
+    text('shallows', p === left ? mx : mx + w, my - 12, 9, '#bae6fd', 700, p === left ? 'left' : 'right');
+    text('deep water', p === left ? mx + w : mx, my - 12, 9, '#fda4af', 700, p === left ? 'right' : 'left');
+  }
+  // Line, bobber and hook
+  if (A.state === 'fly' || A.state === 'wait' || A.state === 'bite' || fighting) {
+    let bx = A.bx, by = wy, hookX = A.bx, hookY = Math.min(bedY(A.bx) - 14, wy + 40 + A.depth * 150);
+    if (A.state === 'fly') {
+      const u = 1 - A.t / 0.6;
+      bx = tx + (A.bx - tx) * u; by = ty + (wy - ty) * u - Math.sin(u * Math.PI) * 120;
+    } else if (fighting) {
+      // The fish comes in towards the jetty and up as you win
+      const u = Math.max(0, Math.min(1, A.progress)), shore = x0 + dir * 80;
+      hookX = A.bx + (shore - A.bx) * u * 0.85 + Math.sin(clock * (A.surge > 0 ? 18 : 5)) * (A.surge > 0 ? 14 : 5);
+      hookY = hookY + (wy + 24 - hookY) * u;
+      bx = hookX;
+    }
+    const lift = A.state === 'bite' ? 6 : A.state === 'wait' ? (A.nibble > 0 ? 3 : Math.sin(clock * 3)) : fighting ? 4 : 0;
+    ctx.strokeStyle = 'rgba(226,232,240,0.8)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(tx, ty);
+    ctx.quadraticCurveTo((tx + bx) / 2, Math.max(ty, by) + (fighting || A.state === 'fly' ? -10 : 40), bx, by + lift); ctx.stroke();
+    if (A.state !== 'fly') {
+      ctx.strokeStyle = 'rgba(226,232,240,0.35)';
+      line(bx, wy + lift, hookX, hookY);
+      if (fighting) drawFish(A.fish.f, hookX + dir * 6, hookY + 4, 34 + 40 * Math.min(1.4, A.fish.strength), -dir);
+      else { ctx.strokeStyle = '#cbd5e1'; ctx.beginPath(); ctx.arc(hookX, hookY - 3, 3, 0, Math.PI); ctx.stroke(); }
+    }
+    if (A.splash > 0) {
+      const r = (1 - A.splash / 0.6) * 30 + 6;
+      ctx.strokeStyle = `rgba(186,230,253,${A.splash})`; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(bx, wy + 2, r, r * 0.3, 0, 0, Math.PI * 2); ctx.stroke();
+    }
+    const r = A.state === 'bite' ? 4 : 6;
+    ctx.fillStyle = '#ef4444'; ctx.beginPath(); ctx.arc(bx, by + lift, r, Math.PI, 0); ctx.fill();
+    ctx.fillStyle = '#f8fafc'; ctx.beginPath(); ctx.arc(bx, by + lift, r, 0, Math.PI); ctx.fill();
+    if (A.state === 'bite') text('!', bx, wy - 30, 34 + Math.sin(clock * 30) * 4, '#facc15', 900);
+  }
+  // Reel and tension bars while fighting
+  if (fighting) {
+    const bw = 200, bx = p === left ? 150 : W - 150 - bw, by = wy - 112;
+    ctx.fillStyle = 'rgba(15,23,42,0.85)'; roundRect(bx - 44, by - 26, bw + 54, 62, 8); ctx.fill();
+    text(A.surge > 0 ? 'THRASHING! LET GO!' : A.fish.f.kind === 'boot' ? 'Something heavy...' : 'Something\'s fighting!', bx + bw / 2 - 17, by - 12, 12, A.surge > 0 ? '#f87171' : '#bae6fd', 900);
+    text('REEL', bx - 6, by + 4, 9, '#86efac', 800, 'right');
+    text('LINE', bx - 6, by + 20, 9, '#fca5a5', 800, 'right');
+    ctx.fillStyle = '#334155'; ctx.fillRect(bx, by, bw, 8); ctx.fillRect(bx, by + 16, bw, 8);
+    ctx.fillStyle = '#4ade80'; ctx.fillRect(bx, by, bw * Math.max(0, Math.min(1, A.progress)), 8);
+    ctx.fillStyle = A.tension > 0.75 ? '#ef4444' : A.tension > 0.5 ? '#f59e0b' : '#38bdf8';
+    ctx.fillRect(bx, by + 16, bw * Math.min(1, A.tension), 8);
+  }
+  // What to do now
+  if (!fishTrip.over && (keyHint(p) || (touchMode && hintsOn && !(vsAI && p === right)))) {
+    const k = touchMode ? 'Tap' : key1(p, 'act');
+    const hint = vsAI && p === right ? '' : {
+      ready: fishTrip.t > 0 ? `${k}: get ready to cast` : '', aim: `${k}: cast!`, fly: '', wait: 'Wait for the bobber to dive...',
+      bite: `${k}: STRIKE!`, fight: touchMode ? 'Hold to reel, let go to rest' : `Hold ${k} to reel, let go to rest`,
+    }[A.state];
+    if (hint) text(hint, p === left ? 150 : W - 150, wy - 150, 13, A.state === 'bite' ? '#fde047' : '#e2e8f0', 800, p === left ? 'left' : 'right');
+  }
+  if (A.msgT > 0) {
+    ctx.globalAlpha = Math.min(1, A.msgT * 2);
+    text(A.msg, p === left ? W / 4 : W * 3 / 4, wy - 190, 18, A.msgColor, 900);
+    ctx.globalAlpha = 1;
+  }
+  // The catch card
+  if (A.card) {
+    const c = A.card, w = 230, h = 120, cx = p === left ? W / 4 : W * 3 / 4, y = 100;
+    ctx.globalAlpha = Math.min(1, c.t / 0.3, (2.4 - c.t) / 0.15);
+    ctx.fillStyle = 'rgba(8,47,73,0.95)'; roundRect(cx - w / 2, y, w, h, 12); ctx.fill();
+    ctx.strokeStyle = c.record ? '#facc15' : '#38bdf8'; ctx.lineWidth = 2; ctx.stroke();
+    text(c.record ? '★ NEW RECORD! ★' : c.f.kind === 'boot' ? 'AN OLD BOOT...' : 'CAUGHT!', cx, y + 15, 11, c.record ? '#facc15' : '#7dd3fc', 900);
+    drawFish(c.f, cx, y + 50, 70 + 30 * c.frac, dir);
+    text(c.f.name, cx, y + 84, 15, '#f8fafc', 900);
+    text(`${fmtLbs(c.lbs)}  ·  $${c.value}`, cx, y + 104, 13, '#4ade80', 800);
+    ctx.globalAlpha = 1;
+  }
+}
+// The power meter's colour bar (blue shallows to red deep water)
+function g2(x, y, w, flip) {
+  const g = ctx.createLinearGradient(flip ? x + w : x, 0, flip ? x : x + w, 0);
+  g.addColorStop(0, '#38bdf8'); g.addColorStop(0.5, '#a78bfa'); g.addColorStop(1, '#f43f5e');
+  ctx.fillStyle = g; ctx.fillRect(x, y, w, 14);
+}
+function drawTripResults() {
+  dimOverlay(0.7);
+  const w = 640, h = 360, x = W / 2 - w / 2, y = 120;
+  ctx.fillStyle = 'rgba(8,30,48,0.97)'; roundRect(x, y, w, h, 16); ctx.fill();
+  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.stroke();
+  text('TRIP OVER', W / 2, y + 34, 30, '#7dd3fc', 900);
+  for (const A of fishTrip.anglers.values()) {
+    const cx = A.p === left ? W / 2 - 160 : W / 2 + 160;
+    text(playerName(A.p), cx, y + 78, 18, A.p.color, 900);
+    const lbs = A.catches.reduce((s, c) => s + c.lbs, 0);
+    text(`${A.catches.length} catch${A.catches.length === 1 ? '' : 'es'}  ·  ${fmtLbs(lbs)}`, cx, y + 104, 13, '#e2e8f0', 700);
+    text(`+$${A.earned}`, cx, y + 136, 28, '#4ade80', 900);
+    const best = A.catches.filter(c => c.f.kind !== 'boot').sort((a, b) => b.value - a.value)[0];
+    if (best) {
+      text('BEST CATCH', cx, y + 176, 10, '#7dd3fc', 800);
+      drawFish(best.f, cx, y + 218, 90, A.p === left ? 1 : -1);
+      text(`${best.f.name}  ·  ${fmtLbs(best.lbs)}`, cx, y + 262, 13, '#f8fafc', 800);
+    } else text(A.catches.length ? 'Only boots...' : 'Nothing biting', cx, y + 218, 14, '#94a3b8', 700);
+  }
+  const hov = mouseOver === 'tripDone', b = tripButtons()[1].box;
+  ctx.fillStyle = hov ? '#334155' : '#0f172a'; roundRect(b.x, b.y, b.w, b.h, 10); ctx.fill();
+  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = hov ? 3 : 2; ctx.stroke();
+  text(hintsOn && !touchMode ? 'Back to the match (Enter)' : 'Back to the match', b.x + b.w / 2, b.y + b.h / 2, 16, '#7dd3fc', 800);
+}
+
 function drawFlipMessage() {
   const p = 1 - flipTimer / FLIP_TIME;
   ctx.globalAlpha = Math.min(1, p * 4);
@@ -4450,10 +4768,11 @@ function drawBoard() {
                : spellsOn ? 'Esc pause  ·  M mute'
                : vsAI ? 'W/S or ↑/↓ to move  ·  Esc pause  ·  M mute'
                       : 'Left: W/S  ·  Right: O/L or ↑/↓  ·  Esc pause  ·  M mute';
-    if (hintsOn) text(hint, W / 2, H - 18, 13, 'rgba(226,232,240,0.7)', 500);
+    if (hintsOn && !tut) text(hint, W / 2, H - 18, 13, 'rgba(226,232,240,0.7)', 500);
     ctx.shadowBlur = 0;
   }
   if (mode === 'play') drawPauseButton();
+  if (tut && mode === 'play') drawTutorial();
   if (hintsOn && touchMode && mode === 'minigame' && minigame && minigame.onKey) {
     const what = { frostbite: 'Tap your side fast to spin the drill', court: 'Tap your side to bribe the judge', shootout: 'Tap your side to shoot' }[minigame.name];
     if (what) {
@@ -4471,6 +4790,7 @@ function drawBoard() {
   else if (mode === 'book') drawBook();
   else if (mode === 'paused') drawPaused();
   else if (mode === 'blackjack') drawBlackjack();
+  else if (mode === 'fishing') drawFishTrip();
   else if (mode === 'over') drawOver();
   if (muted) text('muted', W - 16, 18, 12, COLORS.dim, 500, 'right');
 }
