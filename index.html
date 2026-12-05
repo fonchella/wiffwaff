@@ -2,11 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>WiffWaff</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-  canvas { position: absolute; inset: 0; margin: auto; display: block; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none;
+               -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  canvas { position: absolute; inset: 0; margin: auto; display: block; touch-action: none; }
 </style>
 </head>
 <body>
@@ -1260,7 +1263,7 @@ function actionBoxes(p) {
   return { cash: { x, y: 8, w: 52, h: 40 }, cure, sac: next(), court: next() };
 }
 function actionButtons() {
-  const list = [];
+  const list = [{ id: 'pause', box: PAUSE_BOX, hover: () => {}, click: () => { prevMode = mode; mode = 'paused'; selIndex = 0; touchTargets.clear(); tick(); } }];
   for (const p of vsAI ? [left] : [left, right]) {
     const b = actionBoxes(p), s = p === left ? 'L' : 'R';
     if (b.cure) list.push({ id: 'cure' + s, box: b.cure, hover: () => {}, click: () => buyCure(p) });
@@ -1601,6 +1604,109 @@ canvas.addEventListener('click', e => {
   if (b) { b.click(); mouseOver = null; canvas.style.cursor = 'default'; }
 });
 
+// ---------- Touch controls ----------
+// Drag anywhere on your half to move your paddle to your finger's height (in 1 player, the
+// whole screen is yours). Tap a spell to cast it; tap a stimulant to select it, tap again to use.
+// In mini-games, tapping your half does that game's action.
+let touchMode = false;                 // set by the first touch: switches hints to touch wording
+const touchTargets = new Map();        // touch id -> { p, y }
+const touchFlip = new Map();           // player -> last bow-drill direction tapped (Frostbite)
+const touchOwner = x => vsAI ? left : (x < W / 2 ? left : right);
+const touchPlayers = () => vsAI ? [left] : [left, right];
+function touchDir(p) {
+  for (const t of touchTargets.values()) {
+    if (t.p !== p) continue;
+    const d = t.y - (p.y + PADDLE.h / 2);
+    return Math.abs(d) < 3 ? 0 : Math.max(-1, Math.min(1, d / 24));   // ease in so it never overshoots
+  }
+  return 0;
+}
+// The spell and stimulant slots, as tap targets.
+function spellSlotAt(p, x, y) {
+  if (!spellsOn) return -1;
+  const pw = 240, px = p === left ? 64 : W - 64 - pw, py = H - 98 - 8;
+  const n = SPELLS.length, vis = Math.min(5, n), size = 36, gap = 8, sy = py + 10;
+  const first = Math.max(0, Math.min(n - vis, p.sel - 2));
+  const total = vis * size + (vis - 1) * gap, sx = px + (pw - total) / 2;
+  if (y < sy - 10 || y > sy + size + 10 || x < sx - gap || x > sx + total + gap) return -1;
+  const i = Math.max(0, Math.min(vis - 1, Math.floor((x - sx + gap / 2) / (size + gap))));
+  return first + i;
+}
+function stimSlotAt(p, x, y) {
+  if (!stimsOn) return null;
+  const pw = 240, px = p === left ? 64 : W - 64 - pw, size = 24, gap = 5;
+  if (y < 4 || y > 46 || x < px + 4) return null;
+  const list = visibleStims(p), i = Math.floor((x - px - 8 + gap / 2) / (size + gap));
+  return i >= 0 && i < list.length ? list[i] : null;
+}
+function hudTap(x, y) {
+  if (mode !== 'play') return false;
+  for (const p of touchPlayers()) {
+    const si = spellSlotAt(p, x, y);
+    if (si >= 0) { p.sel = si; tryCast(p, SPELLS[si]); return true; }
+    const st = stimSlotAt(p, x, y);
+    if (st) {
+      if (selectedStim(p) === st) useStim(p, st);
+      else { p.stimSel = STIMULANTS.indexOf(st); tone(480, 0.03, 'triangle', 0.03); }
+      return true;
+    }
+  }
+  return false;
+}
+function minigameTap(p) {
+  if (!minigame || !minigame.onKey) return;
+  if (minigame.name === 'frostbite') {           // alternate the bow drill with each tap
+    const dir = touchFlip.get(p) === 1 ? -1 : 1;
+    touchFlip.set(p, dir);
+    minigame.onKey(p === left ? (dir < 0 ? 'a' : 'd') : (dir < 0 ? 'ArrowLeft' : 'ArrowRight'));
+  } else minigame.onKey(p === left ? 'e' : 'Enter');
+}
+let triedFullscreen = false;
+function goFullscreen() {
+  if (triedFullscreen) return;
+  triedFullscreen = true;
+  const el = document.documentElement;
+  try {
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (req && !document.fullscreenElement) {
+      const r = req.call(el);
+      const lock = () => { try { const l = screen.orientation && screen.orientation.lock && screen.orientation.lock('landscape'); if (l && l.catch) l.catch(() => {}); } catch (e) {} };
+      if (r && r.then) r.then(lock, () => {}); else lock();
+    }
+  } catch (e) {}
+}
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  ensureAudio();
+  touchMode = true;
+  goFullscreen();
+  for (const t of e.changedTouches) {
+    const pt = canvasPoint(t), b = buttonAt(pt.x, pt.y);
+    if (b) { b.hover(); b.click(); mouseOver = null; continue; }
+    if (hudTap(pt.x, pt.y)) continue;
+    if (mode === 'minigame') minigameTap(touchOwner(pt.x));
+    if (mode === 'play' || mode === 'minigame') touchTargets.set(t.identifier, { p: touchOwner(pt.x), y: pt.y });
+  }
+}, { passive: false });
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    const tt = touchTargets.get(t.identifier);
+    if (tt) tt.y = canvasPoint(t).y;
+  }
+}, { passive: false });
+const endTouch = e => { e.preventDefault(); for (const t of e.changedTouches) touchTargets.delete(t.identifier); };
+canvas.addEventListener('touchend', endTouch, { passive: false });
+canvas.addEventListener('touchcancel', endTouch, { passive: false });
+// A pause button for touch screens (and mice), between the scores.
+const PAUSE_BOX = { x: W / 2 - 22, y: 92, w: 44, h: 36 };
+function drawPauseButton() {
+  const b = PAUSE_BOX, hov = mouseOver === 'pause';
+  ctx.fillStyle = hov ? 'rgba(51,65,85,0.9)' : 'rgba(15,23,42,0.7)'; roundRect(b.x, b.y, b.w, b.h, 9); ctx.fill();
+  ctx.strokeStyle = hov ? COLORS.text : 'rgba(148,163,184,0.45)'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = COLORS.text; ctx.fillRect(b.x + 15, b.y + 10, 5, 16); ctx.fillRect(b.x + 24, b.y + 10, 5, 16);
+}
+
 // ---------- Game flow ----------
 function makeBall(homeY, colorKey) {
   return { x: W / 2, y: homeY, vx: 0, vy: 0, r: BALL.r, speed: BALL.startSpeed, homeY, colorKey, state: 'out', serveTimer: 0, dir: 1, trail: [], touched: false };
@@ -1898,12 +2004,12 @@ function update(dt) {
   const down = k => keys.has(k);
   if (vsAI) {
     const ld = ((down('w') || down('arrowup')) ? -1 : 0) + ((down('s') || down('arrowdown')) ? 1 : 0);
-    movePaddle(left, ld, PADDLE.speed, dt);
+    movePaddle(left, ld || touchDir(left), PADDLE.speed, dt);
     const dir = aiDir();
     movePaddle(right, dir, PADDLE.speed * diff().aiSpeed * (aiBlind ? AI_BLIND_SPEED : 1), dt);
   } else {
-    movePaddle(left, (down('w') ? -1 : 0) + (down('s') ? 1 : 0), PADDLE.speed, dt);
-    movePaddle(right, (down('arrowup') ? -1 : 0) + (down('arrowdown') ? 1 : 0), PADDLE.speed, dt);
+    movePaddle(left, ((down('w') ? -1 : 0) + (down('s') ? 1 : 0)) || touchDir(left), PADDLE.speed, dt);
+    movePaddle(right, ((down('arrowup') ? -1 : 0) + (down('arrowdown') ? 1 : 0)) || touchDir(right), PADDLE.speed, dt);
   }
 
   if (vsAI) {
@@ -2150,9 +2256,9 @@ function startBarrage(victim) {
       const down = k => keys.has(k);
       let dir = 0, speed = PADDLE.speed;
       if (victim === left) {
-        dir = ((down('w') || (vsAI && down('arrowup'))) ? -1 : 0) + ((down('s') || (vsAI && down('arrowdown'))) ? 1 : 0);
+        dir = (((down('w') || (vsAI && down('arrowup'))) ? -1 : 0) + ((down('s') || (vsAI && down('arrowdown'))) ? 1 : 0)) || touchDir(left);
       } else if (!vsAI) {
-        dir = (down('arrowup') ? -1 : 0) + (down('arrowdown') ? 1 : 0);
+        dir = ((down('arrowup') ? -1 : 0) + (down('arrowdown') ? 1 : 0)) || touchDir(right);
       } else {
         const c = right.y + PADDLE.h / 2, target = dodgeTarget(c, diffIndex === 0 ? 0.5 : 1.2);
         dir = target < c - 12 ? -1 : target > c + 12 ? 1 : 0;
@@ -2907,7 +3013,8 @@ function drawSpellHud(p) {
   ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6;
   if (p.msgTimer > 0) text(p.msg, x + pw / 2, y - 12, 13, '#fca5a5', 700);
   else {
-    const hint = vsAI ? (p === left ? 'A/D or ←/→ choose  ·  E / Space cast' : 'CPU')
+    const hint = vsAI && p === right ? 'CPU' : touchMode ? 'Tap a spell to cast it'
+               : vsAI ? 'A/D or ←/→ choose  ·  E / Space cast'
                       : (p === left ? 'A/D choose  ·  E cast' : '←/→ choose  ·  Enter cast');
     text(hint, x + pw / 2, y - 12, 11, 'rgba(226,232,240,0.7)', 600);
   }
@@ -2984,7 +3091,8 @@ function drawStimHud(p) {
   // Message or key hint under the panel
   ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6;
   if (p.stimMsgTimer > 0) text(p.stimMsg, x + pw / 2, y + ph + 11, 12, '#fca5a5', 700);
-  else text(vsAI ? (p === left ? 'Q choose  ·  R use' : 'CPU') : (p === left ? 'Q choose  ·  R use' : '. choose  ·  / use'),
+  else text(vsAI && p === right ? 'CPU' : touchMode ? 'Tap to choose  ·  tap again to use'
+            : vsAI ? 'Q choose  ·  R use' : (p === left ? 'Q choose  ·  R use' : '. choose  ·  / use'),
             x + pw / 2, y + ph + 11, 10, 'rgba(226,232,240,0.6)', 600);
   ctx.shadowBlur = 0;
 }
@@ -3041,7 +3149,7 @@ function drawMenu() {
   optionBox('Spells', 0, menuIndex === 4, '#c084fc', spellsOn ? 'On' : 'Off', b[4].box);
   optionBox('Stimulants', 0, menuIndex === 5, '#ef4444', stimsOn ? 'On' : 'Off', b[5].box);
   optionBox('Spell Book', 455, menuIndex === 6, '#c084fc', 'Spells, mini-games, stimulants, money');
-  text('Click, or use the arrow keys and Enter', W / 2, 525, 16, COLORS.text, 500);
+  text(touchMode ? 'Tap to choose' : 'Click, or use the arrow keys and Enter', W / 2, 525, 16, COLORS.text, 500);
   text('P pause  ·  M mute', W / 2, 550, 14, COLORS.dim, 500);
 }
 
@@ -3541,11 +3649,24 @@ function draw() {
     const label = [vsAI ? diff().name : '2 Players', doubleTrouble ? 'Double Trouble' : null].filter(Boolean).join('  ·  ');
     ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6;
     text(label, W / 2, 18, 13, vsAI ? diff().color : COLORS.text, 700);
-    const hint = spellsOn ? 'P pause  ·  M mute'
+    const hint = touchMode ? (vsAI ? 'Drag anywhere to move' : 'Drag on your own half to move')
+               : spellsOn ? 'P pause  ·  M mute'
                : vsAI ? 'W/S or ↑/↓ to move  ·  P pause  ·  M mute'
                       : 'Left: W/S  ·  Right: ↑/↓  ·  P pause  ·  M mute';
     text(hint, W / 2, H - 18, 13, 'rgba(226,232,240,0.7)', 500);
     ctx.shadowBlur = 0;
+  }
+  if (mode === 'play') drawPauseButton();
+  if (touchMode && mode === 'minigame' && minigame && minigame.onKey) {
+    const what = { frostbite: 'Tap your side fast to spin the drill', court: 'Tap your side to bribe the judge', shootout: 'Tap your side to shoot' }[minigame.name];
+    if (what) {
+      ctx.fillStyle = 'rgba(0,0,0,0.55)'; roundRect(W / 2 - 190, H - 40, 380, 30, 10); ctx.fill();
+      text(what, W / 2, H - 25, 15, '#fde047', 800);
+    }
+  }
+  if (touchMode && innerHeight > innerWidth) {
+    ctx.fillStyle = 'rgba(0,0,0,0.8)'; ctx.fillRect(0, H / 2 - 40, W, 80);
+    text('Turn your phone sideways for a bigger game ↻', W / 2, H / 2, 30, '#fde047', 800);
   }
   if (mode === 'flip') drawFlipMessage();
   else if (mode === 'menu') drawMenu();
