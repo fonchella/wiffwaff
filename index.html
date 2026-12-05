@@ -262,7 +262,8 @@ const tick = () => tone(520, 0.05);
 
 // ---------- Music ----------
 // Looping chiptune built from the same square-wave blip as the paddle hit (A4 = 440 Hz, C5 ≈ 520 Hz).
-// Four moods: 'game' (menus and matches), 'tense' (mini-games, blackjack), 'calm' (fishing) and 'zen' (Zen mode).
+// Moods: 'game' (menus and matches), 'tense' (mini-games, blackjack), 'calm' (fishing at night), 'zen' (Zen mode),
+// and 'sunrise' / 'day' / 'sunset' for the times of day in Just Fishing.
 let musicOn = true;
 try { musicOn = localStorage.getItem('wiffwaff-music') !== 'off'; } catch (e) {}
 const hz = n => 440 * Math.pow(2, (n - 69) / 12);     // MIDI note number → frequency
@@ -298,6 +299,19 @@ function mBreath(t, dur, vol = 0.03) {
   g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + dur * 0.45); g.gain.linearRampToValueAtTime(0.0001, t + dur);
   s.connect(f).connect(g).connect(music.gain);
   s.start(t); s.stop(t + dur + 0.05);
+}
+// A sliding sine (bird song is made of these)
+function mGlide(t, f0, f1, dur, vol) {
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = 'sine'; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(music.gain);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+// A little bird: two to four quick chirps
+function mChirp(t, vol = 0.01) {
+  const n = 2 + Math.floor(Math.random() * 3), base = 2300 + Math.random() * 1300, up = Math.random() < 0.5;
+  for (let k = 0; k < n; k++) mGlide(t + k * 0.1, up ? base : base * 1.4, up ? base * 1.4 : base, 0.07, vol);
 }
 function mHat(t, vol, dur = 0.03) {
   const s = actx.createBufferSource(), f = actx.createBiquadFilter(), g = actx.createGain();
@@ -348,6 +362,60 @@ const TRACKS = {
       if (s === 10 && Math.random() < 0.5) mNote(t, ch[Math.floor(Math.random() * 4)] + 24, 0.4, 'sine', 0.018, 0.005);
     },
   },
+  // Just Fishing at sunrise: hopeful D major (D – A/C♯ – Bm – G), arpeggios that climb like the
+  // rising sun, a warm pad, a bell melody every other time round, and the first birds waking up.
+  sunrise: {
+    bpm: 76, vol: 1,
+    chords: [[38, [62, 66, 69, 74]], [37, [61, 64, 69, 73]], [35, [62, 66, 71, 74]], [43, [62, 67, 71, 74]]],
+    tune: [[81, 0], [78, 6], [76, 10], [78, 16 + 0], [81, 16 + 8], [83, 32], [81, 32 + 6], [78, 32 + 10], [79, 48], [78, 48 + 8], [74, 48 + 12]],
+    play(i, t, sd) {
+      const bar = Math.floor(i / 16) % 8, s = i % 16, [root, ch] = this.chords[bar % 4];
+      if (s === 0) {
+        mNote(t, root, sd * 15, 'sine', 0.08, 0.2);
+        ch.forEach(n => mNote(t, n, sd * 15, 'triangle', 0.011, 1));
+      }
+      if (s % 2 === 0) mNote(t, ch[(s / 2) % 4] + (s >= 8 ? 12 : 0), sd * 4, 'sine', 0.028, 0.01);   // climbing
+      if (bar >= 4) for (const [n, at] of this.tune) if (at === (bar - 4) * 16 + s) mBell(t, n, 0.026, 2.4);
+      if ((s === 3 || s === 11) && Math.random() < 0.14) mChirp(t, 0.009);
+    },
+  },
+  // Just Fishing by day: bright and easy G major (G – Em – C – D) at a stroll. A bouncing bass,
+  // off-beat strums, a whistled tune in the G pentatonic, a soft shaker and birds about.
+  day: {
+    bpm: 96, vol: 1.8,           // short, plucky notes: needs a lift to sit level with the other lake songs
+    chords: [[43, [67, 71, 74]], [40, [64, 67, 71]], [36, [64, 67, 72]], [38, [66, 69, 74]]],
+    tunes: [
+      [79, -1, -1, 76, -1, 74, -1, -1, 76, -1, 79, -1, 81, -1, -1, -1, 79, -1, 76, -1, 74, -1, 71, -1, 74, -1, -1, -1, -1, -1, -1, -1],
+      [71, -1, 74, -1, 76, -1, -1, 74, 76, -1, 79, -1, 76, -1, 74, -1, 71, -1, -1, 69, 67, -1, -1, -1, 69, -1, 71, -1, -1, -1, -1, -1],
+    ],
+    play(i, t, sd) {
+      const bar = Math.floor(i / 16) % 8, s = i % 16, [root, ch] = this.chords[bar % 4];
+      const bass = { 0: root, 6: root + 7, 8: root + 12, 10: root + 7 }[s];
+      if (bass !== undefined) mNote(t, bass, sd * 1.8, 'triangle', 0.07, 0.01);
+      if (s === 4 || s === 12) ch.forEach((n, j) => mNote(t + j * 0.02, n, 0.5, 'triangle', 0.018, 0.005));   // strum
+      const n = this.tunes[Math.floor(bar / 2) % 2][(bar % 2) * 16 + s];
+      if (n > 0) { mNote(t, n + 12, 0.35, 'triangle', 0.028, 0.01); mNote(t, n + 12, 0.2, 'square', 0.005); }
+      if (s % 2 === 1) mHat(t, 0.004, 0.04);
+      if (s === 14 && Math.random() < 0.12) mChirp(t, 0.008);
+    },
+  },
+  // Just Fishing at sunset: warm and wistful E♭ (E♭maj7 – Cm7 – A♭maj7 – B♭), slow arpeggios that
+  // sink like the setting sun, long bells, and waves washing in.
+  sunset: {
+    bpm: 70, vol: 1,
+    chords: [[51, [63, 67, 70, 74]], [48, [63, 67, 70, 72]], [44, [63, 67, 68, 72]], [46, [62, 65, 70, 74]]],
+    play(i, t, sd) {
+      const bar = Math.floor(i / 16) % 4, s = i % 16, [root, ch] = this.chords[bar];
+      if (s === 0) {
+        mNote(t, root - 12, sd * 15, 'sine', 0.085, 0.4);
+        ch.forEach(n => mNote(t, n, sd * 15, 'triangle', 0.013, 1.2));
+        if (bar % 2 === 0) mBreath(t, sd * 28, 0.022);
+      }
+      if (s % 2 === 0) mNote(t, ch[3 - (s / 2) % 4] + 12, sd * 5, 'sine', 0.024, 0.02);         // sinking
+      if (s === 0 && bar % 2 === 1) mBell(t, ch[3] + 12, 0.028, 3.5);
+      if (s === 8 && Math.random() < 0.4) mBell(t, ch[Math.floor(Math.random() * 4)] + 12, 0.02, 3);
+    },
+  },
   // Zen mode: very slow and spacious. A low drone and soft pad swell under each chord
   // (Dm9 – B♭maj7 – Fmaj7 – C/E, two bars each), slow breaths of wind, and bells wandering
   // around the D minor pentatonic so the melody never quite repeats. Now and then, a wind chime.
@@ -377,10 +445,11 @@ const TRACKS = {
     },
   },
 };
+const LAKE_SONGS = ['sunrise', 'day', 'sunset', 'calm'];
 function musicTrackFor() {
   if (mode === 'minigame' || mode === 'blackjack') return 'tense';
   if (mode === 'zen') return 'zen';
-  if (mode === 'fishing') return 'calm';
+  if (mode === 'fishing') return fishTrip && fishTrip.relax ? phaseOf(fishTrip.tod).track : 'calm';
   return 'game';
 }
 function updateMusic() {
@@ -389,9 +458,12 @@ function updateMusic() {
   const want = muted || !musicOn ? null : musicTrackFor();
   const now = actx.currentTime, G = music.gain.gain;
   if (want !== music.track) {                     // fade out, then start the new track from its first bar
-    G.cancelScheduledValues(now); G.setValueAtTime(G.value, now); G.linearRampToValueAtTime(0, now + 0.25);
-    if (want) G.linearRampToValueAtTime(TRACKS[want].vol, now + 0.7);
-    music.track = want; music.step = 0; music.next = now + 0.3;
+    // The lake's times of day drift into each other slowly; everything else switches quickly.
+    const slow = LAKE_SONGS.includes(music.track) && LAKE_SONGS.includes(want);
+    const out = slow ? 2.5 : 0.25, back = slow ? 2.5 : 0.45;
+    G.cancelScheduledValues(now); G.setValueAtTime(G.value, now); G.linearRampToValueAtTime(0, now + out);
+    if (want) G.linearRampToValueAtTime(TRACKS[want].vol, now + out + back);
+    music.track = want; music.step = 0; music.next = now + out + 0.05;
   }
   if (!music.track) return;
   const T = TRACKS[music.track], sd = 60 / T.bpm / 4;
@@ -4508,7 +4580,7 @@ function newSchool() {
 // Just Fishing (main menu): one angler, no clock, no patience, no match. Just the lake.
 function openJustFishing() {
   vsAI = true; menuIndex = 11;
-  fishTrip = { t: Infinity, over: false, relax: true, anglers: new Map([[left, newAngler(left)]]), school: newSchool() };
+  fishTrip = { t: Infinity, over: false, relax: true, tod: 0.95, anglers: new Map([[left, newAngler(left)]]), school: newSchool() };
   tripHeld.clear();
   mode = 'fishing'; selIndex = 0;
   [392, 523, 659].forEach((f, i) => tone(f, 0.12, 'triangle', 0.035, i * 0.1));
@@ -4542,6 +4614,7 @@ function tripPress(p) {
 }
 function updateFishTrip(dt) {
   if (!fishTrip) return;
+  if (fishTrip.relax) fishTrip.tod = (fishTrip.tod + dt / DAY_LEN) % 1;   // the sun goes round
   for (const f of fishTrip.school) {
     f.x += f.vx * dt;
     if (f.x < 120 || f.x > W - 120) f.vx = -f.vx;
@@ -4659,24 +4732,117 @@ canvas.addEventListener('mousedown', e => {
 });
 addEventListener('mouseup', () => tripHeld.delete('mouse'));
 
-function drawFishTrip() {
-  const wy = TRIP.water;
-  // Night sky, moon and hills
+// ---------- Day and night (Just Fishing) ----------
+// Time of day d runs 0..1 over DAY_LEN seconds: sunrise, day, sunset, night. Fishing trips in a
+// match are always at night (d = NIGHT_D).
+const DAY_LEN = 300;
+const NIGHT_D = 0.8;
+const PHASES = [                 // where each part of the day ends, and its song
+  { name: 'Sunrise', end: 0.15, track: 'sunrise' },
+  { name: 'Day',     end: 0.50, track: 'day' },
+  { name: 'Sunset',  end: 0.65, track: 'sunset' },
+  { name: 'Night',   end: 1.00, track: 'calm' },
+];
+const phaseOf = d => PHASES.find(p => d < p.end) || PHASES[3];
+// Sky keyframes: sky top/horizon, water top/bottom, hills, and the glow around a low sun.
+const SKY = [
+  { d: 0.00, top: '#1b1740', bot: '#7a3d6e', wt: '#3a2f5a', wb: '#0a1a33', hill: '#1a1230', glow: '#ff6b8a', ga: 0.3 },
+  { d: 0.06, top: '#3d3a8a', bot: '#ff8a3d', wt: '#c0606a', wb: '#14304f', hill: '#2a1838', glow: '#ff9f43', ga: 0.75 },
+  { d: 0.14, top: '#4a90e2', bot: '#ffd6a5', wt: '#3fa7c9', wb: '#0b3b5a', hill: '#3c5a3a', glow: '#ffe29a', ga: 0.3 },
+  { d: 0.30, top: '#2f80ed', bot: '#a8dcff', wt: '#2a9fc9', wb: '#0a3d5c', hill: '#2f6b3f', glow: '#ffffff', ga: 0 },
+  { d: 0.47, top: '#3577d4', bot: '#ffe0a3', wt: '#3195bd', wb: '#0b3a57', hill: '#355f3a', glow: '#ffd27a', ga: 0.3 },
+  { d: 0.56, top: '#5b2d8c', bot: '#ff5a2e', wt: '#d0584a', wb: '#1a2442', hill: '#2a1430', glow: '#ff2d75', ga: 0.85 },
+  { d: 0.65, top: '#1c1446', bot: '#7a2f62', wt: '#40305e', wb: '#0a1a33', hill: '#160f2a', glow: '#c0367a', ga: 0.3 },
+  { d: 0.74, top: '#070b1f', bot: '#1e3a5f', wt: '#0e5a7e', wb: '#062538', hill: '#0f1d33', glow: '#000000', ga: 0 },
+  { d: 0.93, top: '#070b1f', bot: '#1e3a5f', wt: '#0e5a7e', wb: '#062538', hill: '#0f1d33', glow: '#000000', ga: 0 },
+];
+const hexRgb = h => { const n = parseInt(h.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; };
+const mixHex = (a, b, t) => { const A = hexRgb(a), B = hexRgb(b); return '#' + A.map((v, i) => Math.round(v + (B[i] - v) * t).toString(16).padStart(2, '0')).join(''); };
+function skyAt(d) {
+  let i = SKY.length - 1;
+  while (i > 0 && SKY[i].d > d) i--;
+  const a = SKY[i], b = SKY[(i + 1) % SKY.length], span = ((b.d - a.d) + 1) % 1 || 1;
+  const t = (((d - a.d) + 1) % 1) / span, out = {};
+  for (const k in a) out[k] = k === 'd' ? d : k === 'ga' ? a.ga + (b.ga - a.ga) * t : mixHex(a[k], b[k], t);
+  return out;
+}
+// Where the sun or moon is in its arc (u: 0 rising on the left .. 1 setting on the right)
+const skyArc = u => ({ x: 60 + u * (W - 120), y: 275 - Math.sin(u * Math.PI) * 150 });   // peaks below the header
+const clamp01 = v => Math.max(0, Math.min(1, v));
+function starAlpha(d) {
+  if (d >= 0.6) return Math.min(clamp01((d - 0.62) / 0.1), d > 0.93 ? 0.3 + (1 - d) / 0.07 * 0.7 : 1);
+  return d < 0.05 ? 0.3 * (1 - d / 0.05) : 0;
+}
+function clockLabel(d) {
+  const mins = Math.floor(((d * 24 + 5) % 24) * 60), h = Math.floor(mins / 60), m = mins % 60;
+  return `${(h % 12) || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+}
+function drawLakeSky(d, relax) {
+  const wy = TRIP.water, S = skyAt(d);
   let g = ctx.createLinearGradient(0, 0, 0, wy);
-  g.addColorStop(0, '#070b1f'); g.addColorStop(1, '#1e3a5f');
+  g.addColorStop(0, S.top); g.addColorStop(1, S.bot);
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, wy);
-  ctx.fillStyle = 'rgba(254,243,199,0.12)'; circle(W / 2 + 230, 92, 46); ctx.fill();
-  ctx.fillStyle = '#fef3c7'; circle(W / 2 + 230, 92, 26); ctx.fill();
-  ctx.fillStyle = '#0f1d33';
+  // Stars
+  const sa = starAlpha(d);
+  if (sa > 0) for (let i = 0; i < 60; i++) {
+    ctx.globalAlpha = sa * (0.45 + 0.55 * (0.5 + 0.5 * Math.sin(clock * 1.7 + i * 2.3)));
+    ctx.fillStyle = '#f8fafc'; ctx.fillRect((i * 137.5) % W, 8 + (i * 53.7) % (wy - 90), i % 7 ? 1.5 : 2.5, i % 7 ? 1.5 : 2.5);
+  }
+  ctx.globalAlpha = 1;
+  // The glow around a low sun
+  let body = null;
+  if (!relax) body = { x: W / 2 + 230, y: 92, moon: true };
+  else if (d < 0.65) { const u = d / 0.65; body = { ...skyArc(u), moon: false, high: Math.sin(u * Math.PI) }; }
+  else { const u = (d - 0.66) / 0.33; if (u > 0 && u < 1) body = { ...skyArc(u), moon: true }; }
+  if (S.ga > 0.01 && relax) {
+    const gx = body && !body.moon ? body.x : d < 0.3 ? 60 : W - 60;
+    const rg = ctx.createRadialGradient(gx, wy - 30, 10, gx, wy - 30, 460);
+    rg.addColorStop(0, withAlpha(S.glow, S.ga)); rg.addColorStop(1, withAlpha(S.glow, 0));
+    ctx.fillStyle = rg; ctx.fillRect(0, 0, W, wy);
+  }
+  // Sun or moon (it rises and sets behind the hills)
+  if (body) {
+    if (body.moon) {
+      ctx.fillStyle = 'rgba(254,243,199,0.12)'; circle(body.x, body.y, 46); ctx.fill();
+      ctx.fillStyle = '#fef3c7'; circle(body.x, body.y, 26); ctx.fill();
+    } else {
+      const col = mixHex('#ff7a2e', '#fff6d5', clamp01(body.high * 1.6)), r = 30 + (1 - body.high) * 10;
+      const hg = ctx.createRadialGradient(body.x, body.y, r * 0.6, body.x, body.y, r * 3);
+      hg.addColorStop(0, withAlpha(col, 0.55)); hg.addColorStop(1, withAlpha(col, 0));
+      ctx.fillStyle = hg; circle(body.x, body.y, r * 3); ctx.fill();
+      ctx.fillStyle = col; circle(body.x, body.y, r); ctx.fill();
+    }
+  }
+  // Clouds by day, lit pink and gold when the sun is low
+  const cf = relax ? clamp01(Math.min((d - 0.01) / 0.07, (0.68 - d) / 0.07)) : 0;
+  if (cf > 0) {
+    const cc = mixHex('#ffffff', S.glow === '#000000' ? '#ffffff' : S.glow, Math.min(1, S.ga * 1.1));
+    ctx.fillStyle = withAlpha(cc, 0.55 * cf);
+    for (let i = 0; i < 5; i++) {
+      const cx = ((i * 211 + clock * (6 + i * 2)) % (W + 240)) - 120, cy = 50 + (i * 37) % 120;
+      for (const [ox, oy, rx] of [[0, 0, 46], [34, -10, 34], [-34, -6, 30], [12, 8, 40]]) {
+        ctx.beginPath(); ctx.ellipse(cx + ox, cy + oy, rx, rx * 0.45, 0, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+  }
+  // Hills
+  ctx.fillStyle = S.hill;
   ctx.beginPath(); ctx.moveTo(0, wy);
   for (let x = 0; x <= W; x += 40) ctx.lineTo(x, wy - 40 - 30 * Math.sin(x * 0.011) - 18 * Math.sin(x * 0.029 + 1));
   ctx.lineTo(W, wy); ctx.closePath(); ctx.fill();
-  // Water, lake bed and the moon's reflection
+  // Water, and the sun's or moon's reflection
   g = ctx.createLinearGradient(0, wy, 0, H);
-  g.addColorStop(0, '#0e5a7e'); g.addColorStop(1, '#062538');
+  g.addColorStop(0, S.wt); g.addColorStop(1, S.wb);
   ctx.fillStyle = g; ctx.fillRect(0, wy, W, H - wy);
-  ctx.fillStyle = 'rgba(254,243,199,0.18)';
-  for (let i = 0; i < 6; i++) ctx.fillRect(W / 2 + 230 - 30 + Math.sin(clock * 2 + i) * 8, wy + 6 + i * 9, 60 - i * 8, 2);
+  if (body) {
+    ctx.fillStyle = body.moon ? 'rgba(254,243,199,0.18)' : withAlpha(mixHex('#ff9a4a', '#fff6d5', clamp01(body.high * 1.6)), 0.35);
+    for (let i = 0; i < 6; i++) ctx.fillRect(body.x - 30 + Math.sin(clock * 2 + i) * 8, wy + 6 + i * 9, 60 - i * 8, 2);
+  }
+}
+
+function drawFishTrip() {
+  const wy = TRIP.water;
+  drawLakeSky(fishTrip.relax ? fishTrip.tod : NIGHT_D, fishTrip.relax);
   // The school, drifting about
   ctx.globalAlpha = 0.2;
   for (const f of fishTrip.school) drawFish(f.f, f.x, f.y, f.s, f.vx > 0 ? 1 : -1);
@@ -4713,14 +4879,14 @@ function drawFishTrip() {
 }
 function drawJustFishingHeader() {
   const A = fishTrip.anglers.get(left);
-  ctx.shadowColor = 'rgba(0,0,0,0.7)'; ctx.shadowBlur = 8;
-  text('JUST FISHING', W / 2, 34, 28, '#7dd3fc', 900);
-  text('No clock, no patience. Just the lake.', W / 2, 64, 13, '#bae6fd', 600);
-  ctx.shadowBlur = 0;
+  ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 10;
+  text('JUST FISHING', W / 2, 34, 28, '#e0f2fe', 900);
+  text(`${phaseOf(fishTrip.tod).name}  ·  ${clockLabel(fishTrip.tod)}`, W / 2, 64, 14, '#fef3c7', 700);
   const lbs = A.catches.reduce((s, c) => s + c.lbs, 0);
   const best = A.catches.filter(c => c.f.kind !== 'boot').sort((a, b) => b.lbs - a.lbs)[0];
-  text(`${A.catches.length} caught  ·  ${fmtLbs(lbs)}`, W - 30, 30, 14, '#e2e8f0', 800, 'right');
-  if (best) text(`Biggest: ${best.f.name}  ${fmtLbs(best.lbs)}`, W - 30, 50, 12, '#bae6fd', 700, 'right');
+  text(`${A.catches.length} caught  ·  ${fmtLbs(lbs)}`, W - 30, 30, 14, '#f8fafc', 800, 'right');
+  if (best) text(`Biggest: ${best.f.name}  ${fmtLbs(best.lbs)}`, W - 30, 50, 12, '#e0f2fe', 700, 'right');
+  ctx.shadowBlur = 0;
   drawSmallButton('tripBack', tripButtons()[0].box, '‹  Main menu');
 }
 function drawAngler(A) {
@@ -4811,16 +4977,20 @@ function drawAngler(A) {
       ready: fishTrip.t > 0 ? `${k}: get ready to cast` : '', aim: `${k}: cast!`, fly: '', wait: 'Wait for the bobber to dive...',
       bite: `${k}: STRIKE!`, fight: touchMode ? 'Hold to reel, let go to rest' : `Hold ${k} to reel, let go to rest`,
     }[A.state];
-    if (hint) text(hint, p === left ? 150 : W - 150, wy - 150, 13, A.state === 'bite' ? '#fde047' : '#e2e8f0', 800, p === left ? 'left' : 'right');
+    ctx.shadowColor = 'rgba(0,0,0,0.85)'; ctx.shadowBlur = 8;     // readable against a bright daytime sky
+    if (hint) text(hint, p === left ? 150 : W - 150, wy - 150, 13, A.state === 'bite' ? '#fde047' : '#f8fafc', 800, p === left ? 'left' : 'right');
+    ctx.shadowBlur = 0;
   }
   if (A.msgT > 0) {
     ctx.globalAlpha = Math.min(1, A.msgT * 2);
+    ctx.shadowColor = 'rgba(0,0,0,0.85)'; ctx.shadowBlur = 8;
     text(A.msg, p === left ? W / 4 : W * 3 / 4, wy - 190, 18, A.msgColor, 900);
+    ctx.shadowBlur = 0;
     ctx.globalAlpha = 1;
   }
-  // The catch card
+  // The catch card: surfaces in the open water in the middle of the lake, clear of the header and hints
   if (A.card) {
-    const c = A.card, w = 230, h = 120, cx = p === left ? W / 4 : W * 3 / 4, y = 100;
+    const c = A.card, w = 230, h = 120, cx = W / 2 + (p === left ? -125 : 125), y = TRIP.water + 70;
     ctx.globalAlpha = Math.min(1, c.t / 0.3, (2.4 - c.t) / 0.15);
     ctx.fillStyle = 'rgba(8,47,73,0.95)'; roundRect(cx - w / 2, y, w, h, 12); ctx.fill();
     ctx.strokeStyle = c.record ? '#facc15' : '#38bdf8'; ctx.lineWidth = 2; ctx.stroke();
