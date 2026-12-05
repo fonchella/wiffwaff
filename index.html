@@ -261,6 +261,10 @@ const towardDir = p => p === left ? -1 : 1;            // x-direction a ball mov
 const onSideOf = (b, p) => p === left ? b.x < W / 2 : b.x > W / 2;
 const sideX = p => p === left ? W * 0.25 : W * 0.75;
 
+// Control hints ("E cast", "Tap a spell"...). Turn off from the menu to tidy the screen.
+let hintsOn = true;
+// Show a mini-game's keyboard hint for this player? ("CPU" labels always show; touch has its own hint.)
+const keyHint = p => (vsAI && p === right) || (hintsOn && !touchMode);
 // Remember menu choices between visits
 function loadSettings() {
   try {
@@ -268,12 +272,13 @@ function loadSettings() {
     if (typeof s.doubleTrouble === 'boolean') doubleTrouble = s.doubleTrouble;
     if (typeof s.spellsOn === 'boolean') spellsOn = s.spellsOn;
     if (typeof s.stimsOn === 'boolean') stimsOn = s.stimsOn;
+    if (typeof s.hintsOn === 'boolean') hintsOn = s.hintsOn;
     if (Number.isInteger(s.pitch) && PITCHES[s.pitch]) pitchIndex = s.pitch;
     if (Number.isInteger(s.diff) && DIFFICULTIES[s.diff]) diffIndex = s.diff;
   } catch (e) {}
 }
 function saveSettings() {
-  try { localStorage.setItem('wiffwaff', JSON.stringify({ doubleTrouble, spellsOn, stimsOn, pitch: pitchIndex, diff: diffIndex })); } catch (e) {}
+  try { localStorage.setItem('wiffwaff', JSON.stringify({ doubleTrouble, spellsOn, stimsOn, hintsOn, pitch: pitchIndex, diff: diffIndex })); } catch (e) {}
 }
 loadSettings();
 
@@ -1289,7 +1294,7 @@ function drawActionButtons(p) {
     icon(box.x + box.w / 2, box.y + 15, 20);
     text(label, box.x + box.w / 2, box.y + 32, 7.5, ok ? color : '#94a3b8', 800);
     ctx.globalAlpha = 1;
-    if (key) text(key, box.x + box.w - 6, box.y + 7, 8, '#cbd5e1', 900);
+    if (key && hintsOn && !touchMode) text(key, box.x + box.w - 6, box.y + 7, 8, '#cbd5e1', 900);
   };
   one(b.cure, 'cure', !cureProblem(p), drawCureIcon, `CURE $${CURE.price}`, keysFor[0], '#60a5fa');
   one(b.sac, 'sac', !sacrificeProblem(p), drawSacrificeIcon, 'SACRIFICE', keysFor[1], '#f87171');
@@ -1462,6 +1467,7 @@ function choose2P() { vsAI = false; menuIndex = 1; startMatch(); }
 function toggleDouble() { doubleTrouble = !doubleTrouble; saveSettings(); tone(doubleTrouble ? 700 : 400, 0.07); }
 function toggleSpells() { spellsOn = !spellsOn; saveSettings(); tone(spellsOn ? 700 : 400, 0.07); }
 function toggleStims() { stimsOn = !stimsOn; saveSettings(); tone(stimsOn ? 700 : 400, 0.07); }
+function toggleHints() { hintsOn = !hintsOn; saveSettings(); tone(hintsOn ? 700 : 400, 0.07); }
 function cyclePitch(step) { pitchIndex = (pitchIndex + step + PITCHES.length) % PITCHES.length; saveSettings(); tick(); }
 function openBook() { mode = 'book'; bookPage = 0; tick(); }
 
@@ -1473,9 +1479,10 @@ function onKey(key) {
   if (k === 'm') { muted = !muted; return; }
 
   if (mode === 'menu') {
-    const n = 7;
+    const n = 8;
     if (isUp)   { menuIndex = (menuIndex + n - 1) % n; tick(); }
     else if (isDown) { menuIndex = (menuIndex + 1) % n; tick(); }
+    else if ((isLeft || isRight) && menuIndex === 6) toggleHints();
     else if ((isLeft || isRight) && menuIndex === 2) toggleDouble();
     else if ((isLeft || isRight) && menuIndex === 3) cyclePitch(isLeft ? -1 : 1);
     else if ((isLeft || isRight) && menuIndex === 4) toggleSpells();
@@ -1547,11 +1554,12 @@ function buttons() {
     case 'menu': return [
       { id: 'cpu',    cy: 240, hover: () => { menuIndex = 0; }, click: choose1P },
       { id: '2p',     cy: 305, hover: () => { menuIndex = 1; }, click: choose2P },
-      { id: 'dt',     box: { x: W / 2 - 236, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 2; }, click: toggleDouble },
-      { id: 'pitch',  box: { x: W / 2 - 116, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 3; }, click: () => cyclePitch(1) },
-      { id: 'spells', box: { x: W / 2 + 4,   y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 4; }, click: toggleSpells },
-      { id: 'stims',  box: { x: W / 2 + 124, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 5; }, click: toggleStims },
-      { id: 'book',   cy: 455, hover: () => { menuIndex = 6; }, click: openBook },
+      { id: 'dt',     box: { x: W / 2 - 296, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 2; }, click: toggleDouble },
+      { id: 'pitch',  box: { x: W / 2 - 176, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 3; }, click: () => cyclePitch(1) },
+      { id: 'spells', box: { x: W / 2 - 56,  y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 4; }, click: toggleSpells },
+      { id: 'stims',  box: { x: W / 2 + 64,  y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 5; }, click: toggleStims },
+      { id: 'hints',  box: { x: W / 2 + 184, y: ROW_Y - 28, w: 112, h: 56 }, hover: () => { menuIndex = 6; }, click: toggleHints },
+      { id: 'book',   cy: 455, hover: () => { menuIndex = 7; }, click: openBook },
     ];
     case 'play': return actionButtons();
     case 'difficulty': return [
@@ -2168,7 +2176,7 @@ function drawBowDrill(s) {
   text(playerName(s.p), cx, 160, 24, s.p.color, 800);
   const hint = vsAI ? (s.p === left ? 'Alternate A / D  (or ← / →) fast!' : 'CPU')
                     : (s.p === left ? 'Alternate A / D fast!' : 'Alternate ← / → fast!');
-  text(hint, cx, 188, 13, COLORS.text, 600);
+  if (keyHint(s.p)) text(hint, cx, 188, 13, COLORS.text, 600);
 
   // Log
   ctx.fillStyle = '#6b3f1d'; roundRect(cx - 110, cy + 46, 220, 40, 18); ctx.fill();
@@ -2545,7 +2553,7 @@ function startCourt(challenger) {
         text(`Bribes: $${bribes.get(p) * COURT.bribe}`, x, 456, 15, '#4ade80', 800);
         text(`Cash: $${p.cash}`, x, 476, 12, '#cbd5e1', 700);
         const hint = vsAI ? (p === left ? 'E / Space / Enter: bribe $' + COURT.bribe : 'CPU') : (p === left ? 'E: bribe $' + COURT.bribe : 'Enter: bribe $' + COURT.bribe);
-        text(hint, x, 498, 11, '#e2e8f0', 700);
+        if (keyHint(p)) text(hint, x, 498, 11, '#e2e8f0', 700);
       }
       // Odds and timer
       const pct = Math.round(c * 100);
@@ -2651,7 +2659,7 @@ function startShootout(caller) {
     const cx = sideX(s.p), cy = SHOOTOUT.ringY, R = SHOOTOUT.ringR;
     text(playerName(s.p), cx, 170, 24, s.p.color, 800);
     const hint = vsAI ? (s.p === left ? 'Press E, Space or Enter' : 'CPU') : (s.p === left ? 'Press E' : 'Press Enter');
-    text(hint, cx, 196, 13, COLORS.text, 600);
+    if (keyHint(s.p)) text(hint, cx, 196, 13, COLORS.text, 600);
     // Dial
     ctx.fillStyle = 'rgba(15,10,5,0.85)'; circle(cx, cy, R + 14); ctx.fill();
     ctx.strokeStyle = 'rgba(253,230,138,0.35)'; ctx.lineWidth = 2; circle(cx, cy, R + 14); ctx.stroke();
@@ -3012,7 +3020,7 @@ function drawSpellHud(p) {
   // Message or key hint above the panel
   ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6;
   if (p.msgTimer > 0) text(p.msg, x + pw / 2, y - 12, 13, '#fca5a5', 700);
-  else {
+  else if (hintsOn || (vsAI && p === right)) {
     const hint = vsAI && p === right ? 'CPU' : touchMode ? 'Tap a spell to cast it'
                : vsAI ? 'A/D or ←/→ choose  ·  E / Space cast'
                       : (p === left ? 'A/D choose  ·  E cast' : '←/→ choose  ·  Enter cast');
@@ -3091,7 +3099,7 @@ function drawStimHud(p) {
   // Message or key hint under the panel
   ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6;
   if (p.stimMsgTimer > 0) text(p.stimMsg, x + pw / 2, y + ph + 11, 12, '#fca5a5', 700);
-  else text(vsAI && p === right ? 'CPU' : touchMode ? 'Tap to choose  ·  tap again to use'
+  else if (hintsOn || (vsAI && p === right)) text(vsAI && p === right ? 'CPU' : touchMode ? 'Tap to choose  ·  tap again to use'
             : vsAI ? 'Q choose  ·  R use' : (p === left ? 'Q choose  ·  R use' : '. choose  ·  / use'),
             x + pw / 2, y + ph + 11, 10, 'rgba(226,232,240,0.6)', 600);
   ctx.shadowBlur = 0;
@@ -3148,9 +3156,12 @@ function drawMenu() {
   optionBox('Pitch', 0, menuIndex === 3, '#a78bfa', `‹ ${pitch().name} ›`, b[3].box);
   optionBox('Spells', 0, menuIndex === 4, '#c084fc', spellsOn ? 'On' : 'Off', b[4].box);
   optionBox('Stimulants', 0, menuIndex === 5, '#ef4444', stimsOn ? 'On' : 'Off', b[5].box);
-  optionBox('Spell Book', 455, menuIndex === 6, '#c084fc', 'Spells, mini-games, stimulants, money');
-  text(touchMode ? 'Tap to choose' : 'Click, or use the arrow keys and Enter', W / 2, 525, 16, COLORS.text, 500);
-  text('P pause  ·  M mute', W / 2, 550, 14, COLORS.dim, 500);
+  optionBox('Control Hints', 0, menuIndex === 6, '#38bdf8', hintsOn ? 'On' : 'Off', b[6].box);
+  optionBox('Spell Book', 455, menuIndex === 7, '#c084fc', 'Spells, mini-games, stimulants, money');
+  if (hintsOn) {
+    text(touchMode ? 'Tap to choose' : 'Click, or use the arrow keys and Enter', W / 2, 525, 16, COLORS.text, 500);
+    if (!touchMode) text('P pause  ·  M mute', W / 2, 550, 14, COLORS.dim, 500);
+  }
 }
 
 // Spell Book page 2: the mini-games, what sets them off, and what happens.
@@ -3388,7 +3399,7 @@ function drawDifficulty() {
   drawTitle(90, 56);
   text('Choose difficulty', W / 2, 148, 22, COLORS.text, 600);
   DIFFICULTIES.forEach((d, i) => optionBox(d.name, 210 + i * 72, i === diffIndex, d.color, d.blurb));
-  text('Click, or ↑/↓ and Enter  ·  Esc to go back', W / 2, 530, 16, COLORS.dim, 500);
+  if (hintsOn && !touchMode) text('Click, or ↑/↓ and Enter  ·  Esc to go back', W / 2, 530, 16, COLORS.dim, 500);
   drawBackButton();
 }
 
@@ -3537,7 +3548,7 @@ function drawBlackjack() {
       ctx.globalAlpha = 1;
     });
     bjButton('deal', { x: W / 2 - 80, y: 390, w: 160, h: 48 }, `Deal  ($${bjBet()})`);
-    text('←/→ choose bet  ·  Enter deal  ·  Esc back', W / 2, 480, 13, '#bbf7d0', 600);
+    if (hintsOn && !touchMode) text('←/→ choose bet  ·  Enter deal  ·  Esc back', W / 2, 480, 13, '#bbf7d0', 600);
     if (bj.result) text(bj.result, W / 2, 510, 16, '#fca5a5', 800);
     return;
   }
@@ -3560,7 +3571,7 @@ function drawBlackjack() {
     ctx.shadowColor = '#000'; ctx.shadowBlur = 10;
     text(bj.result, W / 2, 470, 28, bj.winner ? bj.winner.color : '#e2e8f0', 900);
     ctx.shadowBlur = 0;
-    bjButton('again', { x: W / 2 - 80, y: 520, w: 160, h: 48 }, 'Play again (Enter)');
+    bjButton('again', { x: W / 2 - 80, y: 520, w: 160, h: 48 }, hintsOn && !touchMode ? 'Play again (Enter)' : 'Play again');
   }
 }
 
@@ -3653,11 +3664,11 @@ function draw() {
                : spellsOn ? 'P pause  ·  M mute'
                : vsAI ? 'W/S or ↑/↓ to move  ·  P pause  ·  M mute'
                       : 'Left: W/S  ·  Right: ↑/↓  ·  P pause  ·  M mute';
-    text(hint, W / 2, H - 18, 13, 'rgba(226,232,240,0.7)', 500);
+    if (hintsOn) text(hint, W / 2, H - 18, 13, 'rgba(226,232,240,0.7)', 500);
     ctx.shadowBlur = 0;
   }
   if (mode === 'play') drawPauseButton();
-  if (touchMode && mode === 'minigame' && minigame && minigame.onKey) {
+  if (hintsOn && touchMode && mode === 'minigame' && minigame && minigame.onKey) {
     const what = { frostbite: 'Tap your side fast to spin the drill', court: 'Tap your side to bribe the judge', shootout: 'Tap your side to shoot' }[minigame.name];
     if (what) {
       ctx.fillStyle = 'rgba(0,0,0,0.55)'; roundRect(W / 2 - 190, H - 40, 380, 30, 10); ctx.fill();
