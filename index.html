@@ -2514,11 +2514,16 @@ function startSacrifice(p) {
 //   drawPaddle(p)        extra drawing on the paddle
 //   aiWants(p)           true when the CPU should use it now
 //   active(p)            true while it's working (lights up its button)
-const SPRING = { price: 30, boost: 0.3, cap: 1600 };
-const MAGNET = { price: 45, charges: 3, time: 2.5, pull: 9 };
+//   cooldown             seconds after each use before it can be used again
+//   cdBlocks(p)          optional: false when the cooldown shouldn't stop this press
+//   cdStarts(p)          optional: called after use(); false when that use shouldn't start the cooldown
+const SPRING = { price: 30, boost: 0.3, cap: 1600, cooldown: 30 };
+const MAGNET = { price: 45, charges: 3, time: 2.5, pull: 9, cooldown: 25 };
 // Fishing: wait = seconds before a bite [min, max]; bite = seconds you have to hook it.
 // reel: how fast the reel winds in (divided by 0.5 + the fish's strength), in full lines a second.
-const ROD = { price: 25, wait: [3, 9], bite: 0.9, reel: 0.45 };
+// pay: every fish's $/lb in the table below is multiplied by this; boot: what an Old Boot fetches.
+// cooldown: seconds from one cast until you can cast again.
+const ROD = { price: 25, wait: [3, 9], bite: 0.9, reel: 0.45, pay: 3, boot: 5, cooldown: 30 };
 // The fish. lbs: weight range (most are near the bottom of it); perLb: $ per lb;
 // power: how hard it fights; rarity: its weight in the draw (bigger = more common).
 // len/tall/mark only change how it's drawn.
@@ -2541,7 +2546,7 @@ function rollFish() {
   let r = Math.random() * FISH.reduce((s, f) => s + f.rarity, 0), f = FISH[0];
   for (const x of FISH) if ((r -= x.rarity) < 0) { f = x; break; }
   const frac = Math.pow(Math.random(), 2.2), lbs = f.lbs[0] + (f.lbs[1] - f.lbs[0]) * frac;
-  return { f, lbs, frac, strength: f.power * (0.7 + 0.6 * frac), value: Math.max(1, Math.round(f.perLb * lbs)) };
+  return { f, lbs, frac, strength: f.power * (0.7 + 0.6 * frac), value: f.perLb ? Math.max(1, Math.round(f.perLb * ROD.pay * lbs)) : ROD.boot };
 }
 // Personal bests (heaviest of each fish), kept between visits
 let fishRecords = {};
@@ -2554,9 +2559,9 @@ function saveFishRecord(c) {
 }
 const JUNK = [
   {
-    id: 'spring', name: 'Spring', color: '#a3e635',
+    id: 'spring', name: 'Spring', color: '#a3e635', cooldown: SPRING.cooldown,
     desc: `Bolt a spring to your paddle's face until the next point. Every return off the flat face fires the ball faster, and it stacks.`,
-    rule: `Spring ($${SPRING.price}): your 1st flat-face return fires the ball ×${1 + SPRING.boost} faster, the 2nd ×${1 + 2 * SPRING.boost}, the 3rd ×${(1 + 3 * SPRING.boost).toFixed(1)}... up to a top speed. Edge hits don't count. It falls off when anyone scores.`,
+    rule: `Spring ($${SPRING.price}): your 1st flat-face return fires the ball ×${1 + SPRING.boost} faster, the 2nd ×${1 + 2 * SPRING.boost}, the 3rd ×${(1 + 3 * SPRING.boost).toFixed(1)}... up to a top speed. Edge hits don't count. It falls off when anyone scores. ${SPRING.cooldown}s cooldown after fitting one.`,
     reset(p) { p.junk.spring = false; p.junk.springStack = 0; },
     active: p => p.junk.spring,
     label: p => p.junk.spring ? `BOING ×${p.junk.springStack}` : `$${SPRING.price}`,
@@ -2607,9 +2612,9 @@ const JUNK = [
     aiWants: p => p.cash >= SPRING.price + 20 && balls.some(b => b.state === 'live' && (p === right ? b.vx > 0 : b.vx < 0)),
   },
   {
-    id: 'magnet', name: 'Magnet', color: '#f43f5e',
+    id: 'magnet', name: 'Magnet', color: '#f43f5e', cooldown: MAGNET.cooldown,
     desc: `Pulls the ball straight to your paddle for ${MAGNET.time}s, even while you're frozen. One magnet per match, good for ${MAGNET.charges} pulls.`,
-    rule: `Magnet ($${MAGNET.price}): ${MAGNET.charges} pulls per match. Each pull bends any ball heading your way onto your paddle for ${MAGNET.time}s. Works while frozen.`,
+    rule: `Magnet ($${MAGNET.price}): ${MAGNET.charges} pulls per match. Each pull bends any ball heading your way onto your paddle for ${MAGNET.time}s. Works while frozen. ${MAGNET.cooldown}s cooldown between pulls.`,
     reset(p) { p.junk.magnetBought = false; p.junk.magnetCharges = 0; p.junk.magnetT = 0; },
     active: p => p.junk.magnetT > 0,
     label: p => p.junk.magnetT > 0 ? 'PULLING' : !p.junk.magnetBought ? `$${MAGNET.price}` : `${p.junk.magnetCharges} LEFT`,
@@ -2675,9 +2680,11 @@ const JUNK = [
     },
   },
   {
-    id: 'rod', name: 'Fishing Rod', color: '#38bdf8',
+    id: 'rod', name: 'Fishing Rod', color: '#38bdf8', cooldown: ROD.cooldown,
+    cdBlocks: p => !p.junk.rod || p.junk.fishing.state === 'idle',   // only casting waits; hooking never does
+    cdStarts: p => p.junk.fishing.state === 'cast',
     desc: `Cast a line into your own half and fish while you play. Hook the bite in time and the reel winds it in by itself. Fish sell by the pound.`,
-    rule: `Fishing Rod ($${ROD.price}): yours for the match, cast as often as you like. When the bobber dives, press use fast to hook it, then it reels itself in. If the ball hits your bobber, the line is cut.`,
+    rule: `Fishing Rod ($${ROD.price}): yours for the match, one cast every ${ROD.cooldown}s. When the bobber dives, press use fast to hook it, then it reels itself in. If the ball hits your bobber, the line is cut.`,
     reset(p) { p.junk.rod = false; p.junk.fishing = { state: 'idle', t: 0 }; p.junk.card = null; p.junk.aiT = 0; },
     active: p => p.junk.rod && (p.junk.fishing.state === 'bite' || p.junk.fishing.state === 'hooked'),
     label(p) {
@@ -2719,19 +2726,27 @@ let aiJunkClock = 0;
 function resetJunk(p) { p.junk = {}; p.junkSel = 0; for (const j of JUNK) j.reset && j.reset(p); }
 function cycleJunk(p) { p.junkSel = ((p.junkSel || 0) + 1) % JUNK.length; tick(); }
 const junkIndex = id => JUNK.findIndex(j => j.id === id);
+// Seconds left on a piece of junk's cooldown (0 when ready, or when it's not blocking right now)
+const junkCD = (p, j) => (p.junk.cd && p.junk.cd[j.id]) || 0;
+const junkWaiting = (p, j) => junkCD(p, j) > 0 && (!j.cdBlocks || j.cdBlocks(p));
+function junkProblem(p, j) {
+  return junkWaiting(p, j) ? `${j.name} ready in ${Math.ceil(junkCD(p, j))}s` : j.problem(p);
+}
 function useJunk(p, j) {
-  const problem = j.problem(p);
+  const problem = junkProblem(p, j);
   if (problem) { p.stimMsg = problem; p.stimMsgTimer = 1.4; p.msg = problem; p.msgTimer = 1.4; tone(140, 0.12, 'square', 0.04); return false; }
   j.use(p);
+  if (j.cooldown && (!j.cdStarts || j.cdStarts(p))) (p.junk.cd = p.junk.cd || {})[j.id] = j.cooldown;
   return true;
 }
 function junkOnHit(p, b, edge) { if (junkOn) for (const j of JUNK) if (j.onHit) j.onHit(p, b, edge); }
 function junkOnPoint() { for (const j of JUNK) if (j.onPoint) j.onPoint(); }
 function updateJunk(dt) {
   for (const j of JUNK) if (j.update) j.update(dt);
+  for (const p of [left, right]) if (p.junk.cd) for (const id in p.junk.cd) p.junk.cd[id] = Math.max(0, p.junk.cd[id] - dt);
   if (vsAI && (aiJunkClock -= dt) <= 0) {
     aiJunkClock = 0.25;
-    for (const j of JUNK) if (!j.problem(right) && j.aiWants && j.aiWants(right) && Math.random() < diff().aiCast * 1.5) { useJunk(right, j); break; }
+    for (const j of JUNK) if (!junkProblem(right, j) && j.aiWants && j.aiWants(right) && Math.random() < diff().aiCast * 1.5) { useJunk(right, j); break; }
   }
 }
 // Buttons: a row under the top panel (or in the top corner when stimulants are off).
@@ -2750,7 +2765,8 @@ function junkButtons() {
 function drawJunkButtons(p) {
   if (!junkOn || !p.junk) return;
   junkBoxes(p).forEach((box, i) => {
-    const j = JUNK[i], ok = !j.problem(p), active = !!(j.active && j.active(p));
+    const j = JUNK[i], ok = !junkProblem(p, j), active = !!(j.active && j.active(p));
+    const wait = junkWaiting(p, j) ? junkCD(p, j) : 0;
     const hov = mouseOver === 'junk' + i + (p === left ? 'L' : 'R');
     ctx.fillStyle = active ? 'rgba(54,83,20,0.85)' : hov && ok ? 'rgba(68,64,60,0.95)' : 'rgba(41,37,36,0.85)';
     roundRect(box.x, box.y, box.w, box.h, 8); ctx.fill();
@@ -2759,6 +2775,15 @@ function drawJunkButtons(p) {
     j.icon(box.x + box.w / 2, box.y + 15, 20, p === right);
     text(j.label(p), box.x + box.w / 2, box.y + 32, 7.5, ok || active ? j.color : '#a8a29e', 800);
     ctx.globalAlpha = 1;
+    if (wait > 0) {
+      // Cooldown: a dark shade that drains away, with the seconds left
+      ctx.save(); roundRect(box.x, box.y, box.w, box.h, 8); ctx.clip();
+      ctx.fillStyle = 'rgba(12,10,9,0.72)';
+      const frac = Math.min(1, wait / j.cooldown);
+      ctx.fillRect(box.x, box.y + box.h * (1 - frac), box.w, box.h * frac);
+      ctx.restore();
+      text(`${Math.ceil(wait)}s`, box.x + box.w / 2, box.y + box.h / 2, 13, '#e7e5e4', 900);
+    }
     // The piece your "use junk" key fires
     if (i === (p.junkSel || 0) && !(vsAI && p === right) && !touchMode) {
       ctx.strokeStyle = '#fde68a'; ctx.lineWidth = 2; roundRect(box.x - 3, box.y - 3, box.w + 6, box.h + 6, 10); ctx.stroke();
@@ -2852,7 +2877,7 @@ function aiFish(p, dt) {
   p.junk.aiT = 0.2;
   const rod = JUNK[junkIndex('rod')], F = p.junk.fishing, skill = diff().aiSpeed;
   if (!p.junk.rod) { if (p.cash >= ROD.price + 30 && Math.random() < 0.03) useJunk(p, rod); return; }
-  if (F.state === 'idle') { if (Math.random() < 0.12) useJunk(p, rod); }
+  if (F.state === 'idle') { if (!junkProblem(p, rod) && Math.random() < 0.12) useJunk(p, rod); }
   else if (F.state === 'bite') { if (Math.random() < skill * 0.6) useJunk(p, rod); }
 }
 function drawFishing(p) {
@@ -4030,7 +4055,7 @@ function drawFishBook() {
     text(f.name, cols[0], y - 6, 13, '#f1f5f9', 800, 'left');
     text(chance < 2 ? 'very rare' : chance < 6 ? 'rare' : chance < 12 ? 'common' : 'very common', cols[0], y + 9, 10, '#94a3b8', 600, 'left');
     text(`${f.lbs[0]} – ${f.lbs[1]} lbs`, cols[1], y, 12, COLORS.text, 600, 'left');
-    text(f.perLb ? `$${f.perLb}` : '$1 flat', cols[2], y, 12, '#4ade80', 700, 'left');
+    text(f.perLb ? `$${+(f.perLb * ROD.pay).toFixed(1)}` : `$${ROD.boot} flat`, cols[2], y, 12, '#4ade80', 700, 'left');
     text('●'.repeat(Math.max(1, Math.round(f.power * 3))), cols[3], y, 10, '#f87171', 800, 'left');
     const best = fishRecords[f.id];
     text(best ? fmtLbs(best) : '—', cols[4], y, 12, best ? '#facc15' : '#475569', 800, 'right');
@@ -4041,7 +4066,7 @@ function drawFishBook() {
   let y = top + 22;
   text('HOW TO FISH', rx + 16, y, 14, '#38bdf8', 800, 'left'); y += 22;
   for (const r of [
-    `Buy the rod ($${ROD.price}) from the scrap heap. It's yours for the match.`,
+    `Buy the rod ($${ROD.price}) from the scrap heap. It's yours for the match, with one cast every ${ROD.cooldown}s.`,
     'Use it to cast. The bobber lands in your own half, level with your paddle.',
     `Wait. Little twitches are nibbles: don't strike. When it dives with a "!", you have ${ROD.bite}s to hook it.`,
     'Hooked it? The reel winds it in by itself. The green bar shows how close it is.',
